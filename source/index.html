@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=6" />
+    <link rel="stylesheet" href="styles.css?v=9" />
   </head>
   <body>
     <div id="login-screen" class="login-screen">
@@ -54,10 +54,12 @@
           <button class="nav-link" data-page="servers"><span class="nav-icon">▦</span> Servers <span id="server-nav-count" class="nav-count" hidden>0</span></button>
           <button class="nav-link auth-nav" data-page="minecraft" hidden><span class="nav-icon">⌘</span> Optional plugin API</button>
           <button class="nav-link" data-page="files"><span class="nav-icon">▤</span> File manager</button>
+          <button class="nav-link" data-page="plugins"><span class="nav-icon">◇</span> Plugins & mods</button>
           <button class="nav-link" data-page="console"><span class="nav-icon">⌘</span> Console</button>
           <button class="nav-link" data-page="backups"><span class="nav-icon">⟳</span> Backups</button>
           <button class="nav-link admin-nav" id="admin-nav" data-page="infrastructure" hidden><span class="nav-icon">◉</span> Infrastructure</button>
           <button class="nav-link admin-nav" id="plans-nav" data-page="plans" hidden><span class="nav-icon">◇</span> Plans & accounts</button>
+          <button class="nav-link" data-page="logs"><span class="nav-icon">▤</span> Logs</button>
           <div class="nav-section-label nav-section-spaced">PREFERENCES</div>
           <button class="nav-link" data-page="settings"><span class="nav-icon">⚙</span> Settings</button>
         </nav>
@@ -75,6 +77,6 @@
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
       <div id="modal-root"></div>
     </div>
-    <script src="app.js?v=8"></script>
+    <script src="app.js?v=16"></script>
   </body>
 </html>

@@ -5,8 +5,10 @@ import test, { TestContext } from "node:test";
 import express from "express";
 import { Pool } from "pg";
 import { createDeletionRouter, DeletionJob } from "./deletions";
-import { deleteServerResources, DeletionTarget } from "./deletion-worker";
+import { deleteServerResources, DeletionTarget, protectedInfrastructureVmids } from "./deletion-worker";
 import { HostedServer } from "./hosted-servers";
+import { withHostedMutation } from "./hosted-mutation-lock";
+import { changeTcpGatewayConfig } from "./tcp-gateway";
 
 const server: HostedServer = { id: "test-server", owner_discord_id: "owner", name: "Test", software: "Paper", version: "26.3",
   address: "test.krumpy.xyz", vmid: 121, vcpus: 4, ram_mb: 4096, disk_gb: 32, ssh_host: "10.0.0.202",
@@ -21,6 +23,8 @@ async function harness(t: TestContext) {
   let ready = true, job: DeletionJob | undefined;
   t.mock.method(pool, "query", async (sql: string, values?: unknown[]) => {
     statements.push(sql);
+    if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+    if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
     if (sql.includes("FROM hosted_servers")) return { rows: values?.[0] === server.id ? [server] : [] };
     if (sql.includes("FROM provisioning_worker")) return { rows: ready ? [{}] : [] };
     if (sql.includes("INSERT INTO server_deletions")) {
@@ -81,6 +85,22 @@ test("failed deletion can be explicitly requeued without releasing server regist
   assert.equal(h.statements.filter(sql => sql.includes("INSERT INTO server_deletions")).length, 2);
   assert.equal(h.statements.some(sql => sql.includes("DELETE FROM hosted_servers")), false);
 });
+test("a server mutation blocks deletion without revealing its status to other accounts", async t => {
+  const h = await harness(t);
+  const pool = new Pool();
+  t.mock.method(pool, "connect", async () => ({
+    async query(sql: string) { return { rows: [sql.includes("pg_try_advisory_lock") ? { locked: true } : { unlocked: true }] }; },
+    release() {},
+  }));
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const operation = withHostedMutation(server.id, () => pending, pool);
+  try {
+    assert.equal((await h.request("other")).status, 404);
+    assert.equal((await h.request("owner")).status, 409);
+    assert.equal(h.statements.some(sql => sql.includes("INSERT INTO server_deletions")), false);
+  } finally { release(); await operation; }
+});
 
 function resources() {
   const removed: string[] = [];
@@ -133,6 +153,54 @@ test("resource teardown refuses foreign VM, disk, DNS or SFTP identities before 
   await assert.rejects(deleteServerResources(server, target, r.dependencies), /protected/);
   await assert.rejects(deleteServerResources({ ...server, owner_discord_id: "changed" }, target, resources().dependencies), /identity/);
   assert.deepEqual(r.removed, []);
+});
+test("dedicated infrastructure VMs cannot be deleted as hosted servers", async () => {
+  const r = resources();
+  r.dependencies.protectedVmids = [...protectedInfrastructureVmids];
+  for (const vmid of [128, 129]) {
+    await assert.rejects(deleteServerResources({ ...server, vmid }, { ...target, vmid }, r.dependencies), /protected/);
+  }
+  assert.deepEqual(r.removed, []);
+});
+test("direct-routed deletion verifies gateway ownership before deleting any resources", async () => {
+  const base = `global
+    maxconn 4096
+
+defaults
+    mode tcp
+    timeout connect 10s
+    timeout client 2h
+    timeout server 2h
+
+frontend local_health
+    bind 127.0.0.1:19000
+    mode http
+    http-request return status 200 content-type text/plain string ready
+`;
+  const id = "12345678-1234-4123-8123-123456789abc";
+  const directTarget = { ...target, id, directPort: 60000 };
+  const directServer = { ...server, id, software: "Vanilla", direct_port: 60000 };
+  const route = { id, ip: server.ssh_host, port: 60000 };
+  const setup = (ip: string) => {
+    const r = resources();
+    const originalConfig = r.dependencies.pve.config;
+    r.dependencies.pve.config = async (vmid, node) => vmid === 128 ?
+      { name: "blockhost-tcp-gateway", net0: "e1000=BC:24:11:7B:A3:D7,bridge=vmbr0" } : originalConfig(vmid, node);
+    r.dependencies.pve.guest = async (_vmid, script) =>
+      script.startsWith("cat ") ? changeTcpGatewayConfig(base, { ...route, ip }) : "";
+    r.users.set(id, { ...r.users.get(server.id)!, username: id });
+    r.users.set("web-" + id, { ...r.users.get("web-" + server.id)!, username: "web-" + id });
+    r.dependencies.route = async () => { r.removed.push("direct-route"); };
+    return r;
+  };
+  const foreign = setup("10.0.0.203");
+  await assert.rejects(deleteServerResources(directServer, directTarget, foreign.dependencies), /ownership/);
+  assert.deepEqual(foreign.removed, []);
+  await assert.rejects(deleteServerResources({ ...directServer, direct_port: 60001 }, directTarget, foreign.dependencies), /identity/);
+  const owned = setup(server.ssh_host);
+  await deleteServerResources(directServer, directTarget, owned.dependencies);
+  assert.ok(owned.removed.includes("direct-route"));
+  assert.ok(!owned.removed.includes("velocity"));
 });
 test("teardown revokes access, removes routing and deletes disks; completed steps are restart-safe", async () => {
   const r = resources();

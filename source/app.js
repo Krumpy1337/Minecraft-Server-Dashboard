@@ -47,18 +47,24 @@ let currentDirectory = "/";
 let currentFiles = [];
 let activeEditor = null;
 let provisioningTimer;
+let provisioningRevision = 0;
+let clearableOperations = [];
+let modrinthRevision = 0;
+let installedRevision = 0;
 const completedCreationJobs = new Set();
 
 const pageTitles = {
   overview: "Overview",
   servers: "Servers",
   files: "File manager",
+  plugins: "Plugins & mods",
   console: "Console",
   backups: "Backups",
   settings: "Settings",
   infrastructure: "Infrastructure",
   minecraft: "Optional plugin API",
   plans: "Plans & accounts",
+  logs: "Logs",
 };
 
 function loadState() {
@@ -181,6 +187,129 @@ async function managementApi(suffix, options = {}, serverId = selectedHostedServ
   return { ...result, etag: response.headers.get("ETag") };
 }
 
+async function loadModrinthProjects(generation, query = "", page = 1) {
+  const revision = ++modrinthRevision;
+  const id = selectedHostedServerId;
+  const output = document.getElementById("modrinth-results");
+  if (!output) return;
+  output.innerHTML = `<div class="empty-state">Searching Modrinth...</div>`;
+  try {
+    const result = await managementApi(`/modrinth?query=${encodeURIComponent(query)}&page=${page}`, {}, id);
+    if (!liveContext(generation, "plugins") || id !== selectedHostedServerId || revision !== modrinthRevision) return;
+    if (!Array.isArray(result.projects) || result.page !== page || !Number.isSafeInteger(result.pageSize) || result.pageSize < 1 ||
+        !Number.isSafeInteger(result.total) || result.total < 0) throw new Error("Invalid Modrinth pagination response.");
+    const lastPage = Math.max(1, Math.ceil(result.total / result.pageSize));
+    if (page > lastPage) return loadModrinthProjects(generation, query, lastPage);
+    const projects = result.projects.map((project) => `<div class="modrinth-project">
+      <div class="server-name"><span class="server-glyph">◇</span><span><strong>${esc(project.title)}</strong><small>${esc(project.description)} · ${esc(project.author)} · ${esc(project.downloads.toLocaleString())} downloads</small></span></div>
+      <button class="button button-dark button-small" data-action="modrinth-install" data-id="${esc(project.id)}" data-title="${esc(project.title)}">Install</button>
+    </div>`).join("") || `<div class="empty-state"><strong>No matching projects</strong>Try another search or check your server version.</div>`;
+    const pages = [...new Set([1, page - 1, page, page + 1, lastPage])].filter(number => number >= 1 && number <= lastPage).sort((a, b) => a - b);
+    const button = (number, label, disabled = false, current = false) =>
+      `<button type="button" class="button button-dark button-small" data-action="modrinth-page" data-page-number="${number}" data-query="${esc(query)}"${disabled ? " disabled" : ""}${current ? ' aria-current="page"' : ""}>${label}</button>`;
+    const navigation = pages.map((number, index) => (index && number > pages[index - 1] + 1 ? `<span aria-hidden="true">…</span>` : "") +
+      button(number, number, number === page, number === page)).join("");
+    output.innerHTML = projects + `<nav class="modrinth-pagination" aria-label="Modrinth results pages">
+      <span>${esc(result.total.toLocaleString())} results · Page ${page} of ${lastPage}</span>
+      <div>${button(page - 1, "Previous", page === 1)}${navigation}${button(page + 1, "Next", page === lastPage)}</div></nav>`;
+  } catch (error) {
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId && revision === modrinthRevision) {
+      output.innerHTML = `<div class="empty-state"><strong>Could not load projects</strong>${esc(error.message)}</div>`;
+    }
+  }
+}
+
+async function installModrinthProject(button) {
+  const id = selectedHostedServerId;
+  const generation = consoleGeneration;
+  if (!window.confirm(`Install ${button.dataset.title}? Check that another version is not already installed. If the server is running, it will stop and restart. Plugins and mods run code on your server.`)) return;
+  button.disabled = true;
+  try {
+    const result = await managementApi("/modrinth/install", {
+      method: "POST", body: { projectId: button.dataset.id }, signal: AbortSignal.timeout(360000),
+    }, id);
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId) {
+      showToast(`${result.filename} installed${result.restarted ? "; server restart requested" : ""}.`);
+      loadInstalledJars(generation);
+    }
+  } catch (error) {
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId) {
+      liveError(error.status ? error : new Error("The connection was interrupted. Installation may still finish; check the files and console before retrying."), "modrinth-error");
+    }
+  }
+  finally { button.disabled = false; }
+}
+
+function installedJarData(button) {
+  return { directory: button.dataset.directory, filename: button.dataset.filename,
+    size: Number(button.dataset.size), modified: Number(button.dataset.modified) };
+}
+
+function installedJarAttributes(jar) {
+  return `data-directory="${esc(jar.directory)}" data-filename="${esc(jar.filename)}" data-size="${jar.size}" data-modified="${jar.modified}"`;
+}
+
+async function loadInstalledJars(generation) {
+  const revision = ++installedRevision, id = selectedHostedServerId;
+  const output = document.getElementById("installed-jar-results");
+  if (!output) return;
+  output.innerHTML = `<div class="empty-state">Loading installed JARs...</div>`;
+  try {
+    const result = await managementApi("/modrinth/installed", {}, id);
+    if (!liveContext(generation, "plugins") || id !== selectedHostedServerId || revision !== installedRevision) return;
+    if (!Array.isArray(result.jars)) throw new Error("Invalid installed JAR response.");
+    output.innerHTML = result.jars.map((jar, index) => {
+      const attributes = installedJarAttributes(jar);
+      return `<div class="modrinth-project"><div class="server-name"><span class="server-glyph">◇</span><span>
+        <strong>${esc(jar.filename)}</strong><small>/${esc(jar.directory)} · ${esc(bytesLabel(jar.size))}</small>
+        <small id="installed-jar-status-${index}" role="status">Not checked for updates</small></span></div>
+        <div class="installed-jar-actions"><button class="button button-dark button-small" data-action="installed-check" data-row="${index}" ${attributes}>Check for updates</button>
+        <button class="button button-dark button-small" data-action="installed-remove" ${attributes}>Uninstall</button></div></div>`;
+    }).join("") || `<div class="empty-state"><strong>No installed plugins or mods</strong>JARs in the server's plugins and mods folders appear here.</div>`;
+  } catch (error) {
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId && revision === installedRevision) {
+      output.innerHTML = `<div class="empty-state"><strong>Could not load installed JARs</strong>${esc(error.message)}</div>`;
+    }
+  }
+}
+
+async function checkInstalledJar(button) {
+  const generation = consoleGeneration, revision = installedRevision, id = selectedHostedServerId;
+  const jar = installedJarData(button), status = document.getElementById(`installed-jar-status-${button.dataset.row}`);
+  button.disabled = true;
+  status.textContent = "Checking Modrinth...";
+  try {
+    const result = await managementApi("/modrinth/check", { method: "POST", body: jar, signal: AbortSignal.timeout(300000) }, id);
+    if (!liveContext(generation, "plugins") || id !== selectedHostedServerId || revision !== installedRevision) return;
+    if (!result.matched) status.textContent = "Not recognized by Modrinth; automatic updates unavailable.";
+    else if (!result.updateVersion) status.textContent = `Version ${result.installedVersion}: no newer compatible release found.`;
+    else status.innerHTML = `Installed ${esc(result.installedVersion)} · Update ${esc(result.updateVersion)} available
+      <button class="button button-dark button-small" data-action="installed-update" ${installedJarAttributes(jar)} data-hash="${esc(result.hash)}" data-update-hash="${esc(result.updateHash)}" data-version="${esc(result.updateVersion)}">Update</button>`;
+  } catch (error) {
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId && revision === installedRevision) status.textContent = error.message;
+  } finally { button.disabled = false; }
+}
+
+async function manageInstalledJar(button, operation) {
+  const generation = consoleGeneration, id = selectedHostedServerId, jar = installedJarData(button);
+  const description = operation === "update" ? `Update ${jar.filename} to ${button.dataset.version}` : `Uninstall ${jar.filename}`;
+  if (!window.confirm(`${description}? The original JAR will be permanently removed without a backup. Configuration files remain. If the server is running, it will stop and restart. Other plugins or mods may depend on this JAR.`)) return;
+  button.disabled = true;
+  try {
+    const result = await managementApi("/modrinth/manage", { method: "POST",
+      body: { ...jar, operation, ...(operation === "update" ? { hash: button.dataset.hash, updateHash: button.dataset.updateHash } : {}) },
+      signal: AbortSignal.timeout(360000) }, id);
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId) {
+      showToast(`${jar.filename} ${operation === "update" ? "updated" : "uninstalled"}${result.restarted ? "; server restart requested" : ""}.`);
+      loadInstalledJars(generation);
+    }
+  } catch (error) {
+    if (liveContext(generation, "plugins") && id === selectedHostedServerId) {
+      liveError(error.status ? error : new Error("The connection was interrupted. The operation may still finish; check the files and console before retrying."), "modrinth-error");
+    }
+  } finally { button.disabled = false; }
+}
+
 function liveError(error, elementId) {
   console.error("Hosted management operation failed:", error);
   const element = document.getElementById(elementId);
@@ -230,18 +359,29 @@ async function loadLiveFiles(generation) {
     document.getElementById("files-error").hidden = true;
     document.getElementById("live-file-rows").innerHTML = currentFiles.map((file) => {
       const filename = `${directory === "/" ? "" : directory}/${file.name}`;
-      return `<tr><td class="file-name">${file.type === "directory" ? `<button class="text-link" data-action="live-directory" data-path="${esc(filename)}">${esc(file.name)}/</button>` : esc(file.name)}</td><td>${file.type === "file" ? esc(bytesLabel(file.size)) : esc(file.type)}</td><td>${esc(new Date(file.modified).toLocaleString())}</td><td><div class="heading-actions">${file.type === "file" ? `<a class="text-link" href="/api/hosted/servers/${encodeURIComponent(id)}/files/content?path=${encodeURIComponent(filename)}" download>Download</a>${file.size <= 256 * 1024 ? `<button class="text-link" data-action="live-file-edit" data-path="${esc(filename)}">Edit</button>` : ""}` : ""}${["file", "directory"].includes(file.type) ? `<button class="text-link" data-action="live-file-rename" data-path="${esc(filename)}">Rename</button><button class="text-link" data-action="live-file-delete" data-path="${esc(filename)}">Delete</button>` : ""}</div></td></tr>`;
+      return `<tr><td class="file-name">${file.type === "directory" ? `<button class="text-link" data-action="live-directory" data-path="${esc(filename)}">${esc(file.name)}/</button>` : esc(file.name)}</td><td>${file.type === "file" ? esc(bytesLabel(file.size)) : esc(file.type)}</td><td>${esc(new Date(file.modified).toLocaleString())}</td><td><div class="heading-actions">${file.type === "file" ? `<a class="text-link" href="/api/hosted/servers/${encodeURIComponent(id)}/files/content?path=${encodeURIComponent(filename)}" download>Download</a>${/\.zip$/i.test(file.name) ? `<button class="text-link" data-action="live-file-unzip" data-path="${esc(filename)}">Unzip</button>` : ""}${file.size <= 256 * 1024 ? `<button class="text-link" data-action="live-file-edit" data-path="${esc(filename)}">Edit</button>` : ""}` : ""}${["file", "directory"].includes(file.type) ? `<button class="text-link" data-action="live-file-rename" data-path="${esc(filename)}">Rename</button><button class="text-link" data-action="live-file-delete" data-path="${esc(filename)}">Delete</button>` : ""}</div></td></tr>`;
     }).join("") || `<tr><td colspan="4" class="muted">This folder is empty.</td></tr>`;
   } catch (error) { if (liveContext(generation, "files")) liveError(error, "files-error"); }
 }
 
-async function liveFileOperation(operation, source, destination) {
+async function liveFileOperation(operation, source, destination, button, conflict) {
   const generation = consoleGeneration;
   const id = selectedHostedServerId;
+  if (button) button.disabled = true;
   try {
-    await managementApi("/files", { method: "POST", body: { operation, path: source, destination } }, id);
-    if (liveContext(generation, "files")) { showToast("File operation completed."); await loadLiveFiles(generation); }
-  } catch (error) { if (liveContext(generation, "files")) liveError(error, "files-error"); }
+    const result = await managementApi("/files", { method: "POST", body: { operation, path: source, destination, ...(operation === "unzip" ? { conflict } : {}) },
+      ...(operation === "unzip" ? { signal: AbortSignal.timeout(31 * 60 * 1000) } : {}) }, id);
+    if (result.operationError) {
+      const error = new Error(result.operationError);
+      error.status = result.status;
+      throw error;
+    }
+    if (liveContext(generation, "files")) { showToast(operation === "unzip" ? "ZIP extracted to the server root." : "File operation completed."); await loadLiveFiles(generation); }
+  } catch (error) {
+    if (liveContext(generation, "files")) liveError(operation === "unzip" && !error.status ?
+      new Error("The connection was interrupted. Extraction may still be running or server files may be incomplete; check before retrying.") : error, "files-error");
+  }
+  finally { if (button) button.disabled = false; }
 }
 
 async function openLiveEditor(filename) {
@@ -280,19 +420,63 @@ async function uploadLiveFiles(list) {
   const generation = consoleGeneration;
   const id = selectedHostedServerId;
   const directory = currentDirectory;
+  let failure;
   try {
     for (const file of files) {
       if (!liveContext(generation, "files")) break;
-      if (file.size > 90 * 1024 * 1024) throw new Error(`${file.name} exceeds 90 MiB. Use SFTP for larger files.`);
+      const zip = /\.zip$/i.test(file.name);
+      const limit = zip ? 1024 ** 3 : 90 * 1024 * 1024;
+      if (file.size > limit) throw new Error(`${file.name} exceeds ${zip ? "1 GiB" : "90 MiB"}. Use SFTP for larger files.`);
       const overwrite = currentFiles.some((entry) => entry.name === file.name);
       if (overwrite && !window.confirm(`Overwrite ${file.name}?`)) continue;
       const filename = `${directory === "/" ? "" : directory}/${file.name}`;
       showToast(`Uploading ${file.name}...`);
-      await managementApi(`/files/content?path=${encodeURIComponent(filename)}`, { method: "PUT", body: file, headers: { "X-Blockhost-Overwrite": String(overwrite) } }, id);
+      if (zip && file.size > 90 * 1024 * 1024) {
+        await uploadLargeZip(file, filename, overwrite, id, generation);
+      } else {
+        await managementApi(`/files/content?path=${encodeURIComponent(filename)}`, { method: "PUT", body: file, headers: { "X-Blockhost-Overwrite": String(overwrite) } }, id);
+      }
       showToast(`${file.name} uploaded.`);
     }
-  } catch (error) { if (liveContext(generation, "files")) liveError(error, "files-error"); }
-  finally { if (liveContext(generation, "files")) await loadLiveFiles(generation); }
+  } catch (error) { failure = error; }
+  finally {
+    if (liveContext(generation, "files")) {
+      await loadLiveFiles(generation);
+      if (failure) liveError(failure, "files-error");
+    }
+  }
+}
+
+async function uploadLargeZip(file, filename, overwrite, id, generation) {
+  const body = { path: filename, size: file.size, overwrite, requestId: crypto.randomUUID() };
+  let reservation;
+  try { reservation = await managementApi("/files/uploads", { method: "POST", body }, id); }
+  catch (error) {
+    if (error.status) throw error;
+    reservation = await managementApi("/files/uploads", { method: "POST", body }, id);
+  }
+  if (typeof reservation.id !== "string" || reservation.offset !== 0) throw new Error("Invalid ZIP upload reservation.");
+  let offset = 0;
+  try {
+    while (offset < file.size) {
+      if (!liveContext(generation, "files") || selectedHostedServerId !== id) throw new Error("ZIP upload cancelled because the page or server changed.");
+      const end = Math.min(file.size, offset + 16000000);
+      showToast(`Uploading ${file.name}: ${Math.floor(offset / file.size * 100)}%`);
+      const result = await managementApi(`/files/uploads/${encodeURIComponent(reservation.id)}?offset=${offset}`, {
+        method: "PUT", body: file.slice(offset, end), signal: AbortSignal.timeout(180000),
+      }, id);
+      if (result.id !== reservation.id || result.offset !== end || result.complete !== (end === file.size)) throw new Error("Invalid ZIP upload response.");
+      offset = end;
+    }
+  } catch (error) {
+    try {
+      await managementApi(`/files/uploads/${encodeURIComponent(reservation.id)}`, { method: "DELETE", body: {} }, id);
+    } catch (cleanupError) {
+      console.error("Could not cancel ZIP upload:", cleanupError);
+      throw new Error(`${error.message} Check the destination; the upload may have completed. Staging cleanup could not be confirmed.`);
+    }
+    throw new Error(`${error.message} The upload was cancelled; check the destination before retrying.`);
+  }
 }
 
 function displaySftpLease(result) {
@@ -431,7 +615,7 @@ function renderFiles() {
   if (currentUser && !currentUser.demo) {
     if (!hostedServersLoaded || !hostedServers.length) return `${pageHeading("File manager", "Files are restricted to your assigned Minecraft server.")}${renderHostedServers()}`;
     return `${pageHeading("File manager", "Browser transfers use the same isolated storage as SFTP.", hostedPicker())}
-      <div class="notice">Stop Minecraft before modifying worlds or core configuration. Browser uploads: 90 MiB per file; text editing: 256 KiB. Use SFTP for larger files. Folder deletion is empty-only.</div>
+      <div class="notice">Stop Minecraft before modifying worlds or core configuration. Browser uploads: ZIP files up to 1 GiB, other files up to 90 MiB; text editing: 256 KiB. ZIP extraction merges into the server root, with limits of 1 GiB per archive, 2 GiB extracted and 5,000 entries. Use SFTP for larger files. Folder deletion is empty-only.</div>
       <div class="notice" id="files-error" role="alert" hidden></div>
       <section class="panel"><div class="panel-heading"><div><h2>Server files</h2><p id="live-directory">/</p></div><div class="heading-actions"><button class="text-link" data-action="live-folder">New folder</button><button class="text-link" data-action="live-files-refresh">Refresh</button><label class="button button-dark button-small">Upload<input id="live-file-upload" type="file" multiple hidden></label></div></div>
         <div class="toolbar live-file-toolbar"><button class="text-link" data-action="live-directory-up">Parent folder</button></div>
@@ -448,6 +632,20 @@ function renderFiles() {
     <div class="toolbar" style="padding:13px 15px 0"><input class="search-field" id="file-search" placeholder="⌕  Search files..." aria-label="Search files"><select class="select-field" id="file-server-select" aria-label="Choose server">${state.servers.map((server) => `<option>${esc(server.name)}</option>`).join("")}</select></div>
     <div class="table-wrap"><table class="data-table"><thead><tr><th>NAME</th><th>TYPE</th><th>SIZE</th><th>LAST MODIFIED</th><th></th></tr></thead><tbody id="file-table-body">${fileTableRows(state.files)}</tbody></table></div></section>
     <section class="panel section-spacer"><div class="panel-heading"><div><h2>Upload files</h2><p>Drag files here, or choose from your computer</p></div></div><label class="drop-zone" id="drop-zone"><span class="drop-icon">↑</span><strong>Drop files to upload</strong><p>JAR files up to 100 MB · World archives up to 2 GB</p><span class="button button-dark button-small">Choose files</span><input id="file-upload" type="file" multiple accept=".jar,.zip,.gz,.properties,.txt,.yml,.json"></label></section>`;
+}
+
+function renderPlugins() {
+  if (!currentUser || currentUser.demo) return `${pageHeading("Plugins & mods", "Find server-compatible projects on Modrinth.")}<div class="notice">Sign in and select a hosted server to manage plugins and mods.</div>`;
+  if (!hostedServersLoaded || !hostedServers.length) return `${pageHeading("Plugins & mods", "Find server-compatible projects on Modrinth.")}${renderHostedServers()}`;
+  const server = hostedServers.find((item) => item.id === selectedHostedServerId) || hostedServers[0];
+  return `${pageHeading("Plugins & mods", "Browse Modrinth projects for your server.", hostedPicker())}
+    <div class="notice">Popular results are matched to ${esc(server.software)} ${esc(server.version)} where possible. Searches include all Modrinth plugins and mods, including incompatible projects; compatibility is checked before installation. Running servers stop and restart; stopped servers remain stopped. Projects declaring required or incompatible dependencies must be checked and installed manually.</div>
+    <div class="notice" id="modrinth-error" role="alert" hidden></div>
+    <section class="panel"><div class="panel-heading"><div><h2>Installed plugins &amp; mods</h2><p>JARs in the plugins and mods folders. Uninstalling removes the JAR, not its configuration.</p></div><button class="text-link" data-action="installed-refresh">Refresh</button></div>
+    <div id="installed-jar-results" aria-live="polite"></div></section>
+    <section class="panel section-spacer"><div class="panel-heading"><div><h2>Discover on Modrinth</h2><p>Popular projects are shown by default.</p></div></div>
+    <form class="toolbar modrinth-toolbar" id="modrinth-search-form"><input class="search-field" id="modrinth-query" maxlength="100" placeholder="Search plugins and mods" aria-label="Search Modrinth"><button class="button button-dark button-small" type="submit">Search</button></form>
+    <div id="modrinth-results" aria-live="polite"></div></section>`;
 }
 
 function fileTableRows(files) {
@@ -484,11 +682,10 @@ function renderConsole() {
 }
 
 function renderHostedServers() {
-  const jobs = ["overview", "servers"].includes(activePage) ? `<div id="provisioning-jobs" aria-live="polite"></div>` : "";
-  if (!hostedServersLoaded) return jobs + `<div class="empty-state"><strong>Loading your servers...</strong></div>`;
-  if (hostedServersError) return jobs + `<div class="empty-state"><strong>Could not load hosted servers</strong>${esc(hostedServersError)} <button class="text-link" data-action="refresh-hosted-servers">Retry</button></div>`;
-  if (!hostedServers.length) return jobs + `<div class="empty-state"><strong>No hosted servers yet</strong>Create a server to provision your first managed VM.</div>`;
-  return jobs + `<div class="servers-grid hosted-server-grid">${hostedServers.map((server) => `<article class="server-card">
+  if (!hostedServersLoaded) return `<div class="empty-state"><strong>Loading your servers...</strong></div>`;
+  if (hostedServersError) return `<div class="empty-state"><strong>Could not load hosted servers</strong>${esc(hostedServersError)} <button class="text-link" data-action="refresh-hosted-servers">Retry</button></div>`;
+  if (!hostedServers.length) return `<div class="empty-state"><strong>No hosted servers yet</strong>Create a server to provision your first managed VM.</div>`;
+  return `<div class="servers-grid hosted-server-grid">${hostedServers.map((server) => `<article class="server-card">
     <div class="server-card-top"><div class="server-name"><span class="server-glyph">▦</span><span><strong>${esc(server.name)}</strong><small>${esc(server.software)} ${esc(server.version)} · VM ${esc(server.vmid)}</small></span></div><span id="live-server-state-${esc(server.id)}" class="server-status ${server.state === "active" ? "" : "offline"}"><i></i>${esc(server.state === "active" ? "Online" : server.state || "Not checked")}</span></div>
     <div class="server-card-body"><div><div class="stat-label">VCPU</div><div class="stat-value">${esc(server.vcpus)}</div></div><div><div class="stat-label">MEMORY</div><div class="stat-value">${esc(server.ramMb / 1024)}<small>GiB</small></div></div><div><div class="stat-label">DISK</div><div class="stat-value">${esc(server.diskGb)}<small>GiB</small></div></div></div>
     ${server.error ? `<div class="notice">${esc(server.error)}</div>` : ""}
@@ -497,9 +694,18 @@ function renderHostedServers() {
   </article>`).join("")}</div>`;
 }
 
+function renderLogs() {
+  const content = currentUser && !currentUser.demo
+    ? `<div id="provisioning-jobs" aria-live="polite"><div class="empty-state"><strong>Loading notifications...</strong></div></div>`
+    : `<div class="empty-state"><strong>No operation notifications in demo mode</strong></div>`;
+  return `${pageHeading("Logs", "Creation and deletion progress and notifications.")}
+    <section class="panel"><div class="panel-heading"><div><h2>Server operations</h2><p>Recent creation and deletion activity</p></div></div>${content}</section>`;
+}
+
 async function pollProvisioningJobs(generation) {
   const accountId = currentUser?.id;
-  const valid = () => generation === consoleGeneration && currentUser?.id === accountId && !currentUser?.demo && ["overview", "servers"].includes(activePage);
+  const revision = provisioningRevision;
+  const valid = () => revision === provisioningRevision && generation === consoleGeneration && currentUser?.id === accountId && !currentUser?.demo && ["overview", "servers", "logs"].includes(activePage);
   try {
     const responses = await Promise.all(["/api/hosting/jobs", "/api/hosting/deletions"].map(url =>
       fetch(url, { credentials: "same-origin", signal: AbortSignal.timeout(10000) })));
@@ -510,7 +716,14 @@ async function pollProvisioningJobs(generation) {
     }));
     if (!valid()) return;
     const element = document.getElementById("provisioning-jobs");
-    if (element) element.innerHTML = [...jobs.filter(job => job.status !== "deleted"), ...deletions].map((job) => `<div class="notice"><strong>${esc(job.name)}</strong> (${esc(job.hostname)}): ${esc(job.status)} - ${esc(job.stage)}${job.error ? `<p role="alert">${esc(job.error)}</p>` : ""}</div>`).join("");
+    const operations = [...jobs.filter(job => job.status !== "deleted").map(job => ({ ...job, kind: "creation" })),
+      ...deletions.map(job => ({ ...job, kind: "deletion" }))];
+    const visible = operations.filter(job => !job.noticeCleared || !["completed", "failed"].includes(job.status));
+    clearableOperations = visible.filter(job => ["completed", "failed"].includes(job.status) && job.noticeVersion)
+      .map(job => ({ kind: job.kind, id: job.id, version: job.noticeVersion }));
+    if (element) element.innerHTML = (clearableOperations.length ? `<button class="text-link" data-action="clear-operation-notices">Clear notifications</button>` : "") +
+      (visible.length ? visible.map((job) => `<div class="notice"><strong>${esc(job.name)}</strong> (${esc(job.hostname)}): ${esc(job.status)} - ${esc(job.stage)}${job.error ? `<p role="alert">${esc(job.error)}</p>` : ""}</div>`).join("")
+        : `<div class="empty-state"><strong>No operation notifications</strong></div>`);
     const finished = jobs.filter((job) => job.status === "completed" && !completedCreationJobs.has(accountId + ":" + job.id));
     for (const job of finished) completedCreationJobs.add(accountId + ":" + job.id);
     const deletionChanged = deletions.some(job => hostedServers.some(server => server.id === job.id &&
@@ -523,6 +736,31 @@ async function pollProvisioningJobs(generation) {
       if (element) element.textContent = `Server operation progress unavailable: ${error.message}`;
     }
   } finally { if (valid()) provisioningTimer = window.setTimeout(() => pollProvisioningJobs(generation), 4000); }
+}
+
+async function clearOperationNotices(control) {
+  const accountId = currentUser?.id, generation = consoleGeneration;
+  const items = clearableOperations.slice();
+  if (!accountId || !items.length) return;
+  provisioningRevision++;
+  window.clearTimeout(provisioningTimer);
+  control.disabled = true;
+  try {
+    const response = await fetch("/api/hosting/notifications/clear", {
+      method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(10000),
+      headers: { "Content-Type": "application/json", "X-Blockhost-Request": "clear-notifications" },
+      body: JSON.stringify({ items }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `Could not clear notifications (${response.status}).`);
+  } catch (error) {
+    if (currentUser?.id === accountId && generation === consoleGeneration) showToast(error.message);
+  } finally {
+    if (currentUser?.id === accountId && generation === consoleGeneration) {
+      control.disabled = false;
+      pollProvisioningJobs(generation);
+    }
+  }
 }
 
 async function loadHostedServers() {
@@ -773,23 +1011,25 @@ function renderPage() {
   window.clearTimeout(provisioningTimer);
   activeEditor = null;
   consoleGeneration++;
-  const renderers = { overview: renderOverview, servers: renderServers, files: renderFiles, console: renderConsole, backups: renderBackups, settings: renderSettings, infrastructure: renderInfrastructure, minecraft: renderMinecraft, plans: renderPlans };
+  const renderers = { overview: renderOverview, servers: renderServers, files: renderFiles, plugins: renderPlugins, console: renderConsole, backups: renderBackups, settings: renderSettings, infrastructure: renderInfrastructure, minecraft: renderMinecraft, plans: renderPlans, logs: renderLogs };
   document.getElementById("page-content").innerHTML = renderers[activePage]();
   const serverCount = document.getElementById("server-nav-count");
   serverCount.textContent = String(currentUser && !currentUser.demo ? hostedServers.length : state.servers.length);
   serverCount.hidden = false;
-  if (currentUser && !currentUser.demo && ["overview", "servers", "console", "files", "settings"].includes(activePage)) {
+  if (currentUser && !currentUser.demo && ["overview", "servers", "console", "files", "plugins", "settings"].includes(activePage)) {
     if (["overview", "servers"].includes(activePage)) pollProvisioningJobs(consoleGeneration);
     if (!hostedServersLoaded) loadHostedServers();
     else if (activePage === "console" && hostedServers.length) pollHostedConsole(consoleGeneration);
     if (hostedServersLoaded && hostedServers.length) {
       if (activePage === "overview" || activePage === "servers") pollHostedMetrics(consoleGeneration);
       if (activePage === "files") { loadLiveFiles(consoleGeneration); loadLiveSftp(consoleGeneration); }
+      if (activePage === "plugins") { loadInstalledJars(consoleGeneration); loadModrinthProjects(consoleGeneration); }
       if (activePage === "settings") loadLiveSettings(consoleGeneration);
     }
   }
   if (activePage === "infrastructure" && !currentUser?.demo) loadProxmoxStats();
   if (activePage === "plans" && currentUser?.isAdmin && !currentUser.demo) loadAdminPlans();
+  if (activePage === "logs" && currentUser && !currentUser.demo) pollProvisioningJobs(consoleGeneration);
   if (activePage === "minecraft") {
     if (currentUser?.demo) {
       document.getElementById("minecraft-server-list").innerHTML = `<div class="empty-state"><strong>Sign in with Discord to connect servers</strong>Demo mode cannot access or store API credentials.</div>`;
@@ -941,9 +1181,9 @@ function deleteHostedServerModal(id) {
       if (!response.ok) throw new Error(result.error || `Deletion request failed (${response.status}).`);
       if (currentUser?.id !== accountId || currentUser.demo) return;
       closeModal();
-      setPage("servers");
+      setPage("logs");
       await loadHostedServers();
-      showToast("Permanent deletion queued. Follow its progress here.");
+      showToast("Permanent deletion queued. Follow its progress in Logs.");
     },
   });
 }
@@ -972,34 +1212,142 @@ async function createServerModal() {
           "Automated creation is not available yet. No server will be created or EULA consent recorded.";
         return;
       }
+      if (!Array.isArray(config.softwareOptions) || !config.softwareOptions.length ||
+          config.softwareOptions.some(software => !["Paper", "Purpur", "Vanilla", "Forge", "Spigot", "Custom", "CustomZip"].includes(software)) || config.version !== "26.3") {
+        throw new Error("The server software options are unavailable. Try again later.");
+      }
 
       const requestId = crypto.randomUUID();
+      let customFileIdentity = null, zipJarsLoaded = false;
       openModal({
         title: "Create a Minecraft server",
-        subtitle: "Paper 26.3 / Java 25. CPU and RAM availability determine the Proxmox node.",
+        subtitle: "Minecraft 26.3 / Java 25. CPU and RAM availability determine the Proxmox node.",
         content: `<div class="modal-notice">${esc(plan.name)}: ${plan.maxServers === null ? "unlimited" : esc(plan.maxServers)} servers, including pending creations.</div>
           <label for="server-name">Server name</label><input class="form-control" id="server-name" name="name" maxlength="48" required>
           <label for="server-slug">Subdomain (.${esc(config.domain)})</label><input class="form-control" id="server-slug" name="slug" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9\\-]{1,30}[a-z0-9]" placeholder="my-server" required>
+          <label for="server-software">Server JAR</label><select class="form-control" id="server-software" name="software" required>${config.softwareOptions.map(software => `<option value="${esc(software)}">${software === "CustomZip" ? "Custom ZIP upload" : esc(software) + (software === "Custom" ? " upload" : " 26.3")}</option>`).join("")}${config.softwareOptions.includes("Custom") ? "" : "<option disabled>Custom upload (not yet available)</option>"}</select>
+          ${config.softwareOptions.includes("Custom") ? `<div id="custom-jar-fields" style="display:none"><label id="custom-file-label" for="custom-jar">Custom JAR (maximum 512 MB)</label><input class="form-control" id="custom-jar" name="customJar" type="file" accept=".jar"><div id="custom-upload-status" class="modal-notice" role="status" aria-live="polite" hidden></div><progress id="custom-upload-progress" max="100" aria-label="Custom server upload progress" style="width:100%;accent-color:var(--green)" hidden></progress><div id="custom-zip-choice" hidden><label for="custom-zip-jar">Server JAR inside the ZIP</label><select class="form-control" id="custom-zip-jar" name="customJarEntry"><option value="">Choose the server JAR</option></select></div><div class="modal-notice">For a ZIP, upload first, then choose its server JAR and select Create server again. Runs with Java 25. Compatibility and player authentication are your responsibility; the dashboard cannot verify them. ZIP launch scripts are not run. The dashboard keeps its own server.properties and EULA configuration.</div></div>` : ""}
           <label for="server-cpu">vCPU</label><input class="form-control" id="server-cpu" name="vcpus" type="number" min="1" max="${esc(plan.maxVcpus)}" value="${Math.min(4, plan.maxVcpus)}" required>
           <label for="server-ram">RAM (MiB)</label><input class="form-control" id="server-ram" name="ramMb" type="number" min="2048" max="${esc(plan.maxRamMb)}" step="256" value="${Math.min(4096, Math.floor(plan.maxRamMb / 256) * 256)}" required>
           <label for="server-disk">Disk (GiB)</label><input class="form-control" id="server-disk" name="diskGb" type="number" min="32" max="${esc(plan.maxDiskGb)}" value="32" required>
-          ${minecraftEulaConsentField()}<div class="modal-notice">Creation can take several minutes. Progress survives page refreshes. Whitelisting defaults off; SFTP still requires your key and an IP grant.</div>`,
+          ${minecraftEulaConsentField()}<div class="modal-notice">Keep this form open while uploading. Once creation is queued, its progress survives page refreshes. Whitelisting defaults off; SFTP still requires your key and an IP grant.</div>`,
         submitText: "Create server",
         onSubmit: async (data) => {
-          const result = await fetch("/api/hosting/jobs", { method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(20000),
-            headers: { "Content-Type": "application/json", "X-Blockhost-Request": "provision" },
-            body: JSON.stringify({ requestId, name: String(data.get("name")), slug: String(data.get("slug")),
-              vcpus: Number(data.get("vcpus")), ramMb: Number(data.get("ramMb")), diskGb: Number(data.get("diskGb")),
-              software: "Paper", version: "26.3", eulaAccepted: data.get("eulaAccepted") === "on" }),
-          });
-          const job = await result.json();
-          if (!result.ok) throw new Error(job.error || `Creation request failed (${result.status}).`);
-          if (currentUser?.id !== accountId || currentUser.demo) return;
-          closeModal();
-          setPage("servers");
-          showToast("Creation queued. You can follow its progress here.");
+          if (currentUser?.id !== accountId || currentUser.demo) throw new Error("Your sign-in changed. Reopen the creation form.");
+          const software = String(data.get("software"));
+          let customUploadId, setUploadStatus = () => {};
+          if (software === "Custom" || software === "CustomZip") {
+            const uploadStatus = document.getElementById("custom-upload-status");
+            const uploadProgress = document.getElementById("custom-upload-progress");
+            setUploadStatus = text => { if (uploadStatus) { uploadStatus.textContent = text; uploadStatus.hidden = false; } };
+            const assertUploadContext = () => {
+              if (currentUser?.id !== accountId || currentUser.demo) throw new Error("Your sign-in changed. Reopen the creation form.");
+              if (document.getElementById("custom-upload-status") !== uploadStatus ||
+                  document.getElementById("server-software")?.value !== software) throw new Error("Server software changed or the form was closed. Reopen the form.");
+            };
+            try {
+              const file = data.get("customJar");
+              const zip = software === "CustomZip";
+              if (!(file instanceof File) || !file.name.toLowerCase().endsWith(zip ? ".zip" : ".jar") || file.size < 1 || file.size > (zip ? 1024 ** 3 : 512000000)) {
+                throw new Error(zip ? "Choose a ZIP file of at most 1 GiB." : "Choose a JAR file of at most 512 MB.");
+              }
+              if (data.get("eulaAccepted") !== "on") throw new Error("Accept the Minecraft EULA before uploading.");
+              const identity = `${file.name}:${file.size}:${file.lastModified}`;
+              if (customFileIdentity && customFileIdentity !== identity) throw new Error("Reopen the form to choose a different JAR.");
+              customFileIdentity = identity;
+              setUploadStatus(`Preparing ${zip ? "ZIP" : "JAR"} upload. Keep this form open.`);
+              uploadProgress.hidden = false;
+              uploadProgress.removeAttribute("value");
+              const reserve = await fetch("/api/hosting/custom-uploads", { method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(20000),
+                headers: { "Content-Type": "application/json", "X-Blockhost-Request": "custom-jar" },
+                body: JSON.stringify({ requestId, size: file.size, ...(zip ? { kind: "zip" } : {}) }) });
+              let upload = await reserve.json();
+              if (!reserve.ok) throw new Error(upload.error || "Could not reserve space for the custom JAR.");
+              if (typeof upload.id !== "string" || !Number.isSafeInteger(upload.offset) || upload.offset < 0 ||
+                  upload.offset > file.size || typeof upload.ready !== "boolean" || upload.ready !== (upload.offset === file.size)) {
+                throw new Error("Invalid custom upload reservation.");
+              }
+              customUploadId = upload.id;
+              assertUploadContext();
+              const progress = offset => {
+                const percent = Math.floor(offset / file.size * 100);
+                uploadProgress.value = percent;
+                setUploadStatus(`Uploading ${zip ? "ZIP" : "JAR"}: ${percent}% (${bytesLabel(offset)} of ${bytesLabel(file.size)}). Keep this form open.`);
+              };
+              progress(upload.offset);
+              while (!upload.ready) {
+                assertUploadContext();
+                if (!Number.isSafeInteger(upload.offset) || upload.offset < 0 || upload.offset >= file.size) throw new Error("Invalid custom JAR upload position.");
+                const end = Math.min(file.size, upload.offset + 16000000);
+                const chunk = await fetch(`/api/hosting/custom-uploads/${encodeURIComponent(customUploadId)}?offset=${upload.offset}`, {
+                  method: "PUT", credentials: "same-origin", signal: AbortSignal.timeout(180000),
+                  headers: { "Content-Type": "application/octet-stream", "X-Blockhost-Request": "custom-jar" },
+                  body: file.slice(upload.offset, end),
+                });
+                upload = await chunk.json();
+                if (!chunk.ok) throw new Error(upload.error || "Custom JAR upload failed. Retry to resume.");
+                if (upload.offset !== end || upload.id !== customUploadId || typeof upload.ready !== "boolean" || upload.ready !== (end === file.size)) throw new Error("Custom JAR upload returned an invalid position.");
+                assertUploadContext();
+                progress(upload.offset);
+              }
+              if (zip && !zipJarsLoaded) {
+                setUploadStatus("ZIP uploaded. Checking the archive for server JARs...");
+                const response = await fetch(`/api/hosting/custom-uploads/${encodeURIComponent(customUploadId)}/jars`, {
+                  credentials: "same-origin", signal: AbortSignal.timeout(30000), headers: { "X-Blockhost-Request": "custom-jar" },
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "Could not inspect the ZIP archive.");
+                if (!Array.isArray(result.jars) || !result.jars.length || result.jars.some(name => typeof name !== "string")) throw new Error("Invalid ZIP JAR list.");
+                assertUploadContext();
+                const select = document.getElementById("custom-zip-jar");
+                select.innerHTML = `<option value="">Choose the server JAR</option>${result.jars.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("")}`;
+                select.required = true;
+                document.getElementById("custom-zip-choice").hidden = false;
+                zipJarsLoaded = true;
+                setUploadStatus("ZIP uploaded. Choose the server JAR below, then select Create server again.");
+                showToast("Choose the server JAR, then create the server.");
+                return;
+              }
+              setUploadStatus("Upload complete. Queuing server creation...");
+            } catch (error) {
+              setUploadStatus(`Upload stopped: ${error.message}. Retry in this form to resume, or reopen it to start over.`);
+              throw error;
+            }
+          }
+          try {
+            if (currentUser?.id !== accountId || currentUser.demo) throw new Error("Your sign-in changed. Reopen the creation form.");
+            const result = await fetch("/api/hosting/jobs", { method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(20000),
+              headers: { "Content-Type": "application/json", "X-Blockhost-Request": "provision" },
+              body: JSON.stringify({ requestId, name: String(data.get("name")), slug: String(data.get("slug")),
+                vcpus: Number(data.get("vcpus")), ramMb: Number(data.get("ramMb")), diskGb: Number(data.get("diskGb")),
+                software, version: config.version, eulaAccepted: data.get("eulaAccepted") === "on",
+                ...(customUploadId ? { customUploadId } : {}), ...(software === "CustomZip" ? { customJarEntry: String(data.get("customJarEntry")) } : {}) }),
+            });
+            const job = await result.json();
+            if (!result.ok) throw new Error(job.error || `Creation request failed (${result.status}).`);
+            if (currentUser?.id !== accountId || currentUser.demo) return;
+            closeModal();
+            setPage("logs");
+            showToast("Creation queued. Follow its progress in Logs.");
+          } catch (error) {
+            setUploadStatus(`Server creation was not confirmed: ${error.message}. Retry in this form or check Logs before starting again.`);
+            throw error;
+          }
         },
       });
+      if (config.softwareOptions.includes("Custom")) {
+        const select = document.getElementById("server-software"), fields = document.getElementById("custom-jar-fields");
+        const file = document.getElementById("custom-jar");
+        const updateCustom = () => {
+          const zip = select.value === "CustomZip", selected = select.value === "Custom" || zip;
+          fields.style.display = selected ? "" : "none"; file.required = selected; file.accept = zip ? ".zip" : ".jar";
+          document.getElementById("custom-file-label").textContent = zip ? "Custom ZIP (maximum 1 GiB)" : "Custom JAR (maximum 512 MB)";
+          document.getElementById("custom-zip-choice").hidden = !zip || !zipJarsLoaded;
+          document.getElementById("custom-zip-jar").required = zip && zipJarsLoaded;
+        };
+        select.addEventListener("change", updateCustom);
+        updateCustom();
+      }
     } catch (error) {
       console.error("Could not check provisioning availability:", error);
       if (loading.isConnected) loading.textContent = `Could not check availability: ${error.message}`;
@@ -1221,9 +1569,22 @@ document.addEventListener("click", (event) => {
   else if (action === "hosted-console") { selectedHostedServerId = id; setPage("console"); }
   else if (action === "hosted-files") { selectedHostedServerId = id; currentDirectory = "/"; setPage("files"); }
   else if (action === "hosted-settings") { selectedHostedServerId = id; setPage("settings"); }
+  else if (action === "modrinth-install") installModrinthProject(control);
+  else if (action === "installed-refresh") loadInstalledJars(consoleGeneration);
+  else if (action === "installed-check") checkInstalledJar(control);
+  else if (action === "installed-update") manageInstalledJar(control, "update");
+  else if (action === "installed-remove") manageInstalledJar(control, "remove");
+  else if (action === "modrinth-page") {
+    const page = Number(control.dataset.pageNumber), query = control.dataset.query;
+    if (Number.isSafeInteger(page) && page > 0 && typeof query === "string") {
+      document.getElementById("modrinth-query").value = query;
+      loadModrinthProjects(consoleGeneration, query, page);
+    }
+  }
   else if (action === "hosted-delete") deleteHostedServerModal(id);
   else if (action === "hosted-power") hostedPower(control.dataset.power, control);
   else if (action === "refresh-hosted-servers") { hostedServersLoaded = false; hostedServersError = ""; renderPage(); }
+  else if (action === "clear-operation-notices") clearOperationNotices(control);
   else if (action === "live-directory") { currentDirectory = control.dataset.path; loadLiveFiles(consoleGeneration); }
   else if (action === "live-directory-up") { currentDirectory = currentDirectory.split("/").slice(0, -1).join("/") || "/"; loadLiveFiles(consoleGeneration); }
   else if (action === "live-files-refresh") loadLiveFiles(consoleGeneration);
@@ -1233,6 +1594,20 @@ document.addEventListener("click", (event) => {
     else if (name) showToast("Enter a folder name without slashes or control characters.");
   }
   else if (action === "live-file-edit") openLiveEditor(control.dataset.path);
+  else if (action === "live-file-unzip") {
+    const filename = control.dataset.path, id = selectedHostedServerId, generation = consoleGeneration;
+    openModal({
+      title: "Unzip archive",
+      subtitle: `Extract ${esc(filename)} into the server root. Stop Minecraft before modifying worlds or core configuration.`,
+      content: `<label for="unzip-conflict">If files already exist</label><select class="form-control" id="unzip-conflict" name="conflict"><option value="skip">Skip matching files</option><option value="overwrite">Overwrite matching files</option></select><div class="modal-notice">Archive folders are preserved and merged with existing folders. This choice applies to all matching files, including worlds and configuration. Other existing files are left untouched.</div>`,
+      submitText: "Unzip",
+      onSubmit: async (data) => {
+        if (!liveContext(generation, "files") || selectedHostedServerId !== id) throw new Error("The selected server changed. Open the archive again.");
+        closeModal();
+        await liveFileOperation("unzip", filename, undefined, control, data.get("conflict"));
+      },
+    });
+  }
   else if (action === "live-file-delete") {
     if (window.confirm(`Delete ${control.dataset.path}? Folders must be empty. This cannot be undone.`)) liveFileOperation("delete", control.dataset.path);
   }
@@ -1290,6 +1665,10 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("submit", (event) => {
+  if (event.target.id === "modrinth-search-form") {
+    event.preventDefault();
+    loadModrinthProjects(consoleGeneration, document.getElementById("modrinth-query").value);
+  }
   if (event.target.id === "live-settings-form") {
     event.preventDefault();
     saveLiveSettings(event.target);

@@ -13,6 +13,8 @@ import { createHostedServersRouter } from "./hosted-servers";
 import { createHostingManagement } from "./hosting-management";
 import { addressPool, createProvisioningRouter, provisioningSchema } from "./provisioning";
 import { createDeletionRouter, deletionSchema } from "./deletions";
+import { modrinthRecoverySchema } from "./modrinth-recovery";
+import { cleanupCustomJarUploads } from "./custom-jar";
 
 interface DiscordAccount extends Express.User {
   id: string;
@@ -503,16 +505,17 @@ function decryptHostedKey(value: string): string {
   if (!serverCredentialsKey) throw new Error("Server credentials are not configured.");
   return decryptApiKey(value, Buffer.from(serverCredentialsKey, "hex"));
 }
-const hostingManagement = createHostingManagement(pool, decryptHostedKey);
 const provisioningAddresses = process.env.HOSTING_IP_START || process.env.HOSTING_IP_END
   ? addressPool(process.env.HOSTING_IP_START || "", process.env.HOSTING_IP_END || "") : [];
-app.use("/api/hosting", createProvisioningRouter(pool, requireAuthenticated));
+const allowedHostedServerHosts = new Set([...provisioningAddresses, ...(process.env.HOSTED_SERVER_ALLOWED_HOSTS ?? "").split(",").map((value) => value.trim()).filter(Boolean)]);
+const hostingManagement = createHostingManagement(pool, decryptHostedKey, undefined, allowedHostedServerHosts);
+app.use("/api/hosting", createProvisioningRouter(pool, requireAuthenticated, adminDiscordIds));
 app.use("/api/hosting", createDeletionRouter(pool, requireAuthenticated, adminDiscordIds));
 app.use("/api/hosted/servers", createHostedServersRouter({
   database: pool,
   requireAuthenticated,
   adminIds: adminDiscordIds,
-  allowedHosts: new Set([...provisioningAddresses, ...(process.env.HOSTED_SERVER_ALLOWED_HOSTS ?? "").split(",").map((value) => value.trim()).filter(Boolean)]),
+  allowedHosts: allowedHostedServerHosts,
   credentialsConfigured: Boolean(serverCredentialsKey),
   decryptPrivateKey: decryptHostedKey,
   management: hostingManagement.router,
@@ -790,6 +793,7 @@ pool
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    await pool.query("ALTER TABLE hosted_servers ADD COLUMN IF NOT EXISTS direct_port INTEGER CHECK (direct_port BETWEEN 60000 AND 61000)");
     await pool.query(`
       CREATE TABLE IF NOT EXISTS sftp_access_grants (
         server_id TEXT NOT NULL REFERENCES hosted_servers(id) ON DELETE CASCADE,
@@ -801,11 +805,34 @@ pool
       )
     `);
     await pool.query("CREATE INDEX IF NOT EXISTS sftp_access_expiry_idx ON sftp_access_grants(expires_at)");
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS hosted_zip_uploads (
+        id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, server_id TEXT NOT NULL REFERENCES hosted_servers(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL REFERENCES discord_accounts(discord_id) ON DELETE CASCADE,
+        session_hash TEXT NOT NULL, destination TEXT NOT NULL, size BIGINT NOT NULL CHECK (size > 0 AND size <= 1073741824),
+        offset_bytes BIGINT NOT NULL DEFAULT 0 CHECK (offset_bytes >= 0 AND offset_bytes <= size),
+        overwrite_existing BOOLEAN NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
     await pool.query(provisioningSchema);
     await pool.query(deletionSchema);
+    await pool.query(modrinthRecoverySchema);
   })
   .then(() => {
     hostingManagement.start();
+    if (process.env.HOSTING_CUSTOM_JAR_DIR) {
+      const directory = process.env.HOSTING_CUSTOM_JAR_DIR;
+      let cleaning = false;
+      const cleanup = async () => {
+        if (cleaning) return;
+        cleaning = true;
+        try { await cleanupCustomJarUploads(pool, directory); }
+        catch (error) { console.error("Custom JAR cleanup failed:", error); }
+        finally { cleaning = false; }
+      };
+      void cleanup();
+      setInterval(() => { void cleanup(); }, 5 * 60 * 1000).unref();
+    }
     app.listen(port, host, () => console.log(`Blockhost server listening on ${host}:${port}.`));
   })
   .catch((error: unknown) => {

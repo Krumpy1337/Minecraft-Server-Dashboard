@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from "crypto";
 import { Router, RequestHandler } from "express";
 import { Client, ConnectConfig } from "ssh2";
+import { Pool } from "pg";
+import { HostedServerBusy, requireHostedServerMutable, withHostedMutation } from "./hosted-mutation-lock";
 
 export interface HostedServer {
   id: string;
@@ -13,6 +15,7 @@ export interface HostedServer {
   vcpus: number;
   ram_mb: number;
   disk_gb: number;
+  direct_port?: number | null;
   ssh_host: string;
   ssh_host_fingerprint: string;
   encrypted_ssh_key: string;
@@ -21,12 +24,8 @@ export interface HostedServer {
 
 export type ConsoleOperation = "status" | "logs" | "command" | "start" | "stop" | "restart" | "metrics" | "settings-get" | "settings-set";
 
-interface Database {
-  query(text: string, values: unknown[]): Promise<{ rows: HostedServer[] }>;
-}
-
 interface Options {
-  database: Database;
+  database: Pool;
   requireAuthenticated: RequestHandler;
   adminIds: Set<string>;
   allowedHosts: Set<string>;
@@ -210,10 +209,14 @@ export function createHostedServersRouter(options: Options): Router {
     }
     const server: HostedServer = res.locals.hostedServer;
     try {
-      await execute(server, options.decryptPrivateKey(server.encrypted_ssh_key), "command", command);
+      await withHostedMutation(server.id, async (client) => {
+        await requireHostedServerMutable(client, server.id);
+        await execute(server, options.decryptPrivateKey(server.encrypted_ssh_key), "command", command);
+      }, options.database);
       console.info("Hosted console command sent:", { serverId: server.id, actorId: req.user!.id });
       res.status(202).json({ accepted: true });
     } catch (error) {
+      if (error instanceof HostedServerBusy) { res.status(409).json({ error: error.message }); return; }
       console.error("Hosted console command failed:", server.id, error instanceof Error ? error.message : "Unknown error");
       res.status(502).json({ error: "The command was not delivered. Check that the server is running." });
     }
@@ -226,10 +229,14 @@ export function createHostedServersRouter(options: Options): Router {
     }
     const server: HostedServer = res.locals.hostedServer;
     try {
-      await execute(server, options.decryptPrivateKey(server.encrypted_ssh_key), action);
+      await withHostedMutation(server.id, async (client) => {
+        await requireHostedServerMutable(client, server.id);
+        await execute(server, options.decryptPrivateKey(server.encrypted_ssh_key), action);
+      }, options.database);
       console.info("Hosted server power operation:", { serverId: server.id, actorId: req.user!.id, action });
       res.json({ accepted: true });
     } catch (error) {
+      if (error instanceof HostedServerBusy) { res.status(409).json({ error: error.message }); return; }
       console.error("Hosted power operation failed:", server.id, error instanceof Error ? error.message : "Unknown error");
       res.status(502).json({ error: "Could not complete the server power operation." });
     }

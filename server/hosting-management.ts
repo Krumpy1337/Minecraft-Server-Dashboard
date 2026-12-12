@@ -1,15 +1,23 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { close as closeFile, open as openFile, readFileSync, write as writeFileChunk } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { Transform } from "node:stream";
+import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Request, RequestHandler, Router } from "express";
+import * as crc32 from "crc-32";
 import { Pool, PoolClient } from "pg";
 import { Client, FileEntryWithStats, SFTPWrapper, Stats, utils } from "ssh2";
+import * as yauzl from "yauzl";
 import { executeConsole, executeRestrictedSsh, HostedServer, sshOptions } from "./hosted-servers";
 import { minecraftStatus } from "./minecraft-status";
+import { HostedServerBusy, requireNoPendingModrinthRestart, withHostedMutation } from "./hosted-mutation-lock";
+import { recoverModrinthRestarts } from "./modrinth-recovery";
+import { downloadModrinth, installModrinthJar, modrinthFile, modrinthLoaders, modrinthUpdate, ModrinthError, searchModrinth, verifyModrinthFile } from "./modrinth";
+import { inspectZipEntries, zipArchiveLimit } from "./zip";
 
 type JsonObject = Record<string, unknown>;
 function object(value: unknown): value is JsonObject { return Boolean(value && typeof value === "object" && !Array.isArray(value)); }
@@ -17,14 +25,29 @@ class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 const uploadLimit = 90 * 1024 * 1024;
+const zipUploadLimit = zipArchiveLimit;
+const zipChunkLimit = 16_000_000;
+const zipUploadBudget = 4 * 1024 * 1024 * 1024;
 const editLimit = 256 * 1024;
-export function uploadCounter(editing: boolean): Transform {
-  const limit = editing ? editLimit : uploadLimit;
+export function uploadCounter(editing: boolean, zip = false): Transform {
+  const limit = editing ? editLimit : zip ? zipUploadLimit : uploadLimit;
   let bytes = 0;
   return new Transform({ transform(chunk: Buffer, _encoding, callback) {
     bytes += chunk.length;
     callback(bytes > limit ? new HttpError(413, "Upload exceeded its size limit.") : null, chunk);
   } });
+}
+export function playerStatusTarget(server: HostedServer): { host: string; port: number } {
+  if (server.direct_port != null) {
+    if (!Number.isInteger(server.direct_port) || server.direct_port < 60000 || server.direct_port > 61000) {
+      throw new Error("Invalid direct gateway port.");
+    }
+    return { host: "10.0.0.17", port: server.direct_port };
+  }
+  const host = process.env.VELOCITY_STATUS_HOST;
+  const port = Number(process.env.VELOCITY_STATUS_PORT || 37001);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Velocity status connection is not configured.");
+  return { host, port };
 }
 export function filePath(value: unknown): string {
   if (value === undefined || value === "" || value === "/") return "/";
@@ -109,6 +132,141 @@ async function readSmallFile(sftp: SFTPWrapper, filename: string): Promise<Buffe
 }
 function revision(content: Buffer): string { return `"${createHash("sha256").update(content).digest("hex")}"`; }
 
+export async function extractZip(sftp: SFTPWrapper, filename: string, conflict: unknown): Promise<string> {
+  if (conflict !== "skip" && conflict !== "overwrite") throw new HttpError(400, "Choose whether to skip or overwrite matching files.");
+  if (!/\.zip$/i.test(filename) || filename === "/" || !path.posix.basename(filename).slice(0, -4)) {
+    throw new HttpError(400, "Select a ZIP archive with a non-empty name.");
+  }
+  const stats = await safePath(sftp, filename);
+  if (!stats?.isFile()) throw new HttpError(400, "Select a regular ZIP file.");
+  if (stats.size > zipUploadLimit) throw new HttpError(413, "ZIP archives must be at most 1 GiB.");
+  const destination = "/";
+  const destinationStats = await safePath(sftp, destination);
+  if (!destinationStats?.isDirectory()) throw new HttpError(409, "The server root is not a folder.");
+
+  const stagingDirectory = process.env.HOSTING_CUSTOM_JAR_DIR || tmpdir();
+  if (!path.isAbsolute(stagingDirectory)) throw new Error("ZIP staging directory must be absolute.");
+  const temporary = path.join(stagingDirectory, ".blockhost-unzip-" + randomUUID());
+  const archive = await new Promise<number>((resolve, reject) =>
+    openFile(temporary, "wx+", 0o600, (error, fd) => error ? reject(error) : resolve(fd)));
+  let unlinked = false;
+  let zip: yauzl.ZipFile | undefined;
+  let modified = false;
+  try {
+    await unlink(temporary);
+    unlinked = true;
+    const writer = new Writable({ write(chunk: Buffer, _encoding, callback) {
+      const write = (offset: number) => writeFileChunk(archive, chunk, offset, chunk.length - offset, null, (error, bytes) => {
+        if (error) callback(error);
+        else if (!bytes) callback(new Error("ZIP staging write made no progress."));
+        else if (offset + bytes === chunk.length) callback();
+        else write(offset + bytes);
+      });
+      write(0);
+    } });
+    await pipeline(sftp.createReadStream(filename), uploadCounter(false, true), writer);
+    zip = await new Promise<yauzl.ZipFile>((resolve, reject) =>
+      yauzl.fromFd(archive, { lazyEntries: true, autoClose: false, strictFileNames: true }, (error, value) =>
+        error || !value ? reject(new HttpError(400, "Could not read the ZIP archive.")) : resolve(value)));
+    const { entries, paths } = await inspectZipEntries(zip, "", (status, message) => new HttpError(status, message));
+    if (conflict === "overwrite" && entries.some(item => !item.directory && "/" + item.name === path.posix.normalize(filename))) {
+      throw new HttpError(409, "The archive contains its own path and cannot overwrite itself.");
+    }
+    const directories = [...paths.entries()].filter(([, type]) => type === "directory")
+      .map(([name]) => name).sort((a, b) => a.split("/").length - b.split("/").length);
+    for (const directory of directories) {
+      const target = "/" + directory;
+      const current = await safePath(sftp, target, true);
+      if (current && !current.isDirectory()) throw new HttpError(409, "An extraction folder conflicts with an existing file.");
+      if (!current) {
+        await action(callback => sftp.mkdir(target, { mode: 0o770 }, callback));
+        modified = true;
+      }
+    }
+    for (const item of entries) {
+      if (item.directory) continue;
+      const target = "/" + item.name;
+      const current = await safePath(sftp, target, true);
+      if (current && !current.isFile()) throw new HttpError(409, "An extracted file conflicts with an existing folder or special file.");
+      if (current && conflict === "skip") continue;
+      const stream = await new Promise<Readable>((resolve, reject) =>
+        zip!.openReadStream(item.entry, (error, value) => error || !value ? reject(error || new Error("Cannot read ZIP entry.")) : resolve(value)));
+      let checksum = 0;
+      const verify = new Transform({
+        transform(chunk: Buffer, _encoding, callback) { checksum = crc32.buf(chunk, checksum); callback(null, chunk); },
+        flush(callback) { callback((checksum >>> 0) === item.entry.crc32 ? undefined : new HttpError(400, "ZIP entry checksum does not match.")); },
+      });
+      const staged = path.posix.join(path.posix.dirname(target), ".blockhost-upload-" + randomUUID());
+      let committed = false;
+      let stagedCreated = false;
+      try {
+        const writer = sftp.createWriteStream(staged, { flags: "wx", mode: 0o660 });
+        writer.once("open", () => { stagedCreated = true; });
+        await pipeline(stream, verify, writer);
+        const latest = await safePath(sftp, target, true);
+        if (latest && !latest.isFile()) throw new HttpError(409, "An extracted file conflicts with an existing folder or special file.");
+        if (!current && latest) throw new HttpError(409, "A file appeared during extraction. Check it before retrying.");
+        await action(callback => sftp.rename(staged, target, callback));
+        committed = true;
+        modified = true;
+      } finally {
+        stream.destroy();
+        if (!committed && stagedCreated) {
+          try { if (await exists(sftp, staged)) await action(callback => sftp.unlink(staged, callback)); }
+          catch (cleanupError) { console.error("Could not remove interrupted ZIP entry:", cleanupError instanceof Error ? cleanupError.message : "Unknown error"); }
+        }
+      }
+    }
+    return destination;
+  } catch (error) {
+    if (modified) {
+      const message = error instanceof Error ? error.message : "Extraction failed.";
+      throw new HttpError(error instanceof HttpError ? error.status : 502, `${message} Extraction may be incomplete; check the destination before retrying.`);
+    }
+    throw error;
+  } finally {
+    try {
+      if (zip) await new Promise<void>((resolve, reject) => {
+        zip!.once("close", resolve);
+        zip!.once("error", reject);
+        zip!.close();
+      });
+      else await action(callback => closeFile(archive, callback));
+    }
+    finally { if (!unlinked) await unlink(temporary); }
+  }
+}
+
+function installedJar(value: unknown): { directory: string; filename: string; size: number; modified: number; path: string } {
+  if (!object(value) || !["plugins", "mods"].includes(String(value.directory)) ||
+      typeof value.filename !== "string" || value.filename.length > 255 || !/\.jar$/i.test(value.filename) ||
+      /[\\/\x00-\x1f\x7f]/.test(value.filename) || !Number.isSafeInteger(value.size) || Number(value.size) < 0 ||
+      !Number.isSafeInteger(value.modified) || Number(value.modified) < 0) throw new HttpError(400, "Invalid installed JAR.");
+  const directory = String(value.directory);
+  return { directory, filename: value.filename, size: Number(value.size), modified: Number(value.modified),
+    path: `/${directory}/${value.filename}` };
+}
+async function checkInstalledJar(sftp: SFTPWrapper, jar: ReturnType<typeof installedJar>): Promise<void> {
+  const stats = await safePath(sftp, jar.path);
+  if (!stats?.isFile() || stats.size !== jar.size || stats.mtime !== jar.modified) {
+    throw new HttpError(409, "The JAR changed. Refresh the installed list before trying again.");
+  }
+}
+async function installedJarHash(sftp: SFTPWrapper, jar: ReturnType<typeof installedJar>): Promise<string> {
+  await checkInstalledJar(sftp, jar);
+  if (jar.size > 512_000_000) throw new HttpError(413, "This JAR exceeds the 512 MB verification limit. Manage it using SFTP.");
+  const hash = createHash("sha512");
+  let bytes = 0;
+  for await (const chunk of sftp.createReadStream(jar.path)) {
+    bytes += chunk.length;
+    if (bytes > jar.size) throw new HttpError(409, "The JAR changed while reading it. Refresh and retry.");
+    hash.update(chunk);
+  }
+  if (bytes !== jar.size) throw new HttpError(409, "The JAR changed while reading it. Refresh and retry.");
+  await checkInstalledJar(sftp, jar);
+  return hash.digest("hex");
+}
+
 export class SftpGateway {
   readonly host = process.env.SFTP_GATEWAY_HOST!;
   readonly publicHost = process.env.SFTP_GATEWAY_PUBLIC_HOST || "sftp.krumpy.xyz";
@@ -186,7 +344,11 @@ export class SftpGateway {
 }
 
 interface Grant { server_id: string; ip: string; expires_at: Date }
-export function createHostingManagement(database: Pool, decrypt: (value: string) => string) {
+interface ModrinthServices {
+  open(server: HostedServer, key: string): Promise<{ client: Client; sftp: SFTPWrapper }>;
+  execute: typeof executeConsole;
+}
+export function createHostingManagement(database: Pool, decrypt: (value: string) => string, modrinthServices?: ModrinthServices, allowedHosts = new Set<string>()) {
   const names = ["HOST", "FINGERPRINT", "API_URL", "CA_FILE", "API_USER", "API_PASSWORD", "ACCESS_FINGERPRINT", "ACCESS_KEY_FILE"];
   const configured = names.some((name) => Boolean(process.env["SFTP_GATEWAY_" + name]));
   if (configured && names.some((name) => !process.env["SFTP_GATEWAY_" + name])) throw new Error("SFTP_GATEWAY configuration is incomplete.");
@@ -194,6 +356,7 @@ export function createHostingManagement(database: Pool, decrypt: (value: string)
   const router = Router();
   const samples = new Map<string, { invocation: string; time: number; cpu: bigint }>();
   const lastMutation = new Map<string, { count: number; reset: number }>();
+  const activeZipExtractions = new Set<string>();
   const requireGateway = () => {
     if (!gateway) throw new HttpError(503, "SFTP gateway is not configured.");
     return gateway;
@@ -257,9 +420,10 @@ export function createHostingManagement(database: Pool, decrypt: (value: string)
     }
     const now = Date.now();
     for (const [key, value] of lastMutation) if (value.reset <= now) lastMutation.delete(key);
-    const key = `${req.user!.id}:${res.locals.hostedServer.id}`;
+    const chunk = req.method === "PUT" && req.path.startsWith("/files/uploads/");
+    const key = `${req.user!.id}:${res.locals.hostedServer.id}${chunk ? ":zip-chunks" : ""}`;
     const value = lastMutation.get(key) || { count: 0, reset: now + 10000 };
-    if (value.count >= 20) { res.setHeader("Retry-After", "10"); res.status(429).json({ error: "Too many operations. Wait ten seconds." }); return; }
+    if (value.count >= (chunk ? 100 : 20)) { res.setHeader("Retry-After", "10"); res.status(429).json({ error: "Too many operations. Wait ten seconds." }); return; }
     value.count++;
     lastMutation.set(key, value);
     next();
@@ -269,10 +433,188 @@ export function createHostingManagement(database: Pool, decrypt: (value: string)
       const result = await handler(req, res.locals.hostedServer);
       if (!res.headersSent) res.json(result);
     } catch (error) {
-      if (error instanceof HttpError) { res.status(error.status).json({ error: error.message }); return; }
+      if (error instanceof HttpError || error instanceof ModrinthError) { res.status(error.status).json({ error: error.message }); return; }
+      if (error instanceof HostedServerBusy) { res.status(409).json({ error: error.message }); return; }
       next(error);
     }
   };
+  router.get("/modrinth", route(async (req, server) => {
+    if (req.query.query !== undefined && typeof req.query.query !== "string") throw new HttpError(400, "Invalid search query.");
+    if (req.query.page !== undefined && (typeof req.query.page !== "string" || !/^[1-9][0-9]*$/.test(req.query.page))) {
+      throw new HttpError(400, "Invalid Modrinth results page.");
+    }
+    try { return await searchModrinth(server.software, server.version, req.query.query || "", Number(req.query.page || 1)); }
+    catch (error) {
+      if (error instanceof ModrinthError) throw error;
+      console.error("Modrinth search failed:", error instanceof Error ? error.message : "Unknown error");
+      throw new HttpError(502, "Could not search Modrinth. Try again later.");
+    }
+  }));
+  async function withJarConnection<T>(server: HostedServer, work: (sftp: SFTPWrapper, key: string) => Promise<T>): Promise<T> {
+    const key = decrypt(server.encrypted_ssh_key);
+    const connection = await (modrinthServices ? modrinthServices.open(server, key) : requireGateway().open(server, key));
+    const timer = setTimeout(() => connection.client.destroy(), 300000);
+    timer.unref();
+    try { return await work(connection.sftp, key); }
+    finally { clearTimeout(timer); connection.sftp.end(); connection.client.end(); }
+  }
+  router.get("/modrinth/installed", route(async (_req, server) => withJarConnection(server, async sftp => {
+    const jars: Array<{ directory: string; filename: string; size: number; modified: number }> = [];
+    for (const directory of ["plugins", "mods"]) {
+      const stats = await safePath(sftp, `/${directory}`, true);
+      if (!stats) continue;
+      if (!stats.isDirectory()) throw new HttpError(409, `The ${directory} path is not a folder.`);
+      const handle = await call<Buffer>(callback => sftp.opendir(`/${directory}`, callback));
+      try {
+        let count = 0;
+        while (true) {
+          const entries = await readDirectoryChunk(sftp, handle);
+          if (!entries) break;
+          for (const entry of entries) {
+            if (++count > 1000) throw new HttpError(413, `The ${directory} folder exceeds the 1000-entry limit.`);
+            if (entry.attrs.isFile() && /\.jar$/i.test(entry.filename) && !entry.filename.startsWith(".blockhost-upload-")) {
+              jars.push({ directory, filename: entry.filename, size: entry.attrs.size, modified: entry.attrs.mtime });
+            }
+          }
+        }
+      } finally { await action(callback => sftp.close(handle, callback)); }
+    }
+    jars.sort((a, b) => a.filename.localeCompare(b.filename));
+    return { jars };
+  })));
+  router.post("/modrinth/check", guard, route(async (req, server) => {
+    const jar = installedJar(req.body);
+    return withJarConnection(server, async sftp => {
+      const hash = await installedJarHash(sftp, jar);
+      const result = await modrinthUpdate(hash, server.software, server.version);
+      return result.matched ? { matched: true, hash, installedVersion: result.installedVersion,
+        updateVersion: result.update?.version ?? null, updateHash: result.update?.sha512 ?? null } : { matched: false, hash };
+    });
+  }));
+  router.post("/modrinth/manage", guard, route(async (req, server) => {
+    const jar = installedJar(req.body);
+    const operation = req.body?.operation;
+    if (!["update", "remove"].includes(operation) || (operation === "update" &&
+        (typeof req.body.hash !== "string" || !/^[a-f0-9]{128}$/.test(req.body.hash) ||
+         typeof req.body.updateHash !== "string" || !/^[a-f0-9]{128}$/.test(req.body.updateHash)))) {
+      throw new HttpError(400, "Invalid JAR operation.");
+    }
+    return withHostedMutation(server.id, async client => {
+      await requireNoPendingModrinthRestart(client, server.id);
+      if ((await client.query("SELECT 1 FROM server_deletions WHERE server_id=$1", [server.id])).rows.length) {
+        throw new HttpError(409, "This server is being deleted.");
+      }
+      return withJarConnection(server, async (sftp, key) => {
+        const execute = modrinthServices?.execute ?? executeConsole;
+        const temporary = `/${jar.directory}/.blockhost-upload-${randomUUID()}`;
+        let staged = false, committed = false, restartRecorded = false, originalHash = "";
+        let updateVersion = "";
+        const result = await installModrinthJar({
+          async stage() {
+            originalHash = await installedJarHash(sftp, jar);
+            if (operation === "update") {
+              if (originalHash !== req.body.hash) throw new HttpError(409, "The JAR changed. Check for updates again.");
+              const found = await modrinthUpdate(originalHash, server.software, server.version);
+              if (!found.matched || !found.update) throw new HttpError(409, "No newer compatible update is available. Check again.");
+              if (found.update.sha512 !== req.body.updateHash) throw new HttpError(409, "The available update changed. Check again before updating.");
+              updateVersion = found.update.version;
+              const download = await downloadModrinth(found.update);
+              if (!download.body) throw new HttpError(502, "The Modrinth download was empty.");
+              const body = download.body;
+              const chunks = async function* () { for await (const chunk of body) yield Buffer.from(chunk); };
+              const target = sftp.createWriteStream(temporary, { flags: "wx", mode: 0o660 });
+              target.once("open", () => { staged = true; });
+              await pipeline(Readable.from(chunks()), verifyModrinthFile(found.update), target);
+            }
+          },
+          async state() { return (await execute(server, key, "status")).trim(); },
+          async stop() {
+            await client.query("INSERT INTO modrinth_restart_pending(server_id) VALUES($1)", [server.id]);
+            restartRecorded = true;
+            await execute(server, key, "stop");
+          },
+          async commit() {
+            if (await installedJarHash(sftp, jar) !== originalHash) throw new HttpError(409, "The JAR changed during the operation. Refresh and retry.");
+            if (operation === "update") await action(callback => sftp.rename(temporary, jar.path, callback));
+            else await action(callback => sftp.unlink(jar.path, callback));
+            committed = true;
+          },
+          async cleanup() {
+            if (staged && !committed && await exists(sftp, temporary)) await action(callback => sftp.unlink(temporary, callback));
+          },
+          async start() {
+            if (!restartRecorded) return;
+            await execute(server, key, "start");
+            await client.query("DELETE FROM modrinth_restart_pending WHERE server_id=$1", [server.id]);
+          },
+        }, operation === "update" ? "The JAR was updated" : "The JAR was removed");
+        console.info("Installed JAR managed:", { serverId: server.id, actorId: req.user!.id, operation, directory: jar.directory });
+        return { operation, version: updateVersion || null, ...result };
+      });
+    }, database);
+  }));
+  router.post("/modrinth/install", guard, route(async (req, server) => {
+    if (typeof req.body?.projectId !== "string") throw new HttpError(400, "Select a Modrinth project.");
+    return withHostedMutation(server.id, async (client) => {
+      await requireNoPendingModrinthRestart(client, server.id);
+      if ((await client.query("SELECT 1 FROM server_deletions WHERE server_id=$1", [server.id])).rows.length) {
+        throw new HttpError(409, "This server is being deleted.");
+      }
+      const file = await modrinthFile(req.body.projectId, server.software, server.version);
+      const directory = modrinthLoaders(server.software).some((loader) => ["paper", "spigot", "bukkit"].includes(loader)) ? "/plugins" : "/mods";
+      const filename = path.posix.join(directory, file.filename);
+      const temporary = path.posix.join(directory, ".blockhost-upload-" + randomUUID());
+      const key = decrypt(server.encrypted_ssh_key);
+      const connection = await (modrinthServices ? modrinthServices.open(server, key) : requireGateway().open(server, key));
+      const execute = modrinthServices?.execute ?? executeConsole;
+      const timer = setTimeout(() => {
+        console.error("Modrinth file transfer exceeded its deadline:", server.id);
+        connection.client.destroy();
+      }, 300000);
+      timer.unref();
+      let staged = false;
+      let committed = false;
+      let restartRecorded = false;
+      const result = await installModrinthJar({
+        async stage() {
+          const stats = await safePath(connection.sftp, directory, true);
+          if (!stats) await action((callback) => connection.sftp.mkdir(directory, { mode: 0o770 }, callback));
+          else if (!stats.isDirectory()) throw new HttpError(409, "The plugin or mod directory is not a folder.");
+          if (await safePath(connection.sftp, filename, true)) throw new HttpError(409, "That JAR already exists. Remove it manually before installing.");
+          const download = await downloadModrinth(file);
+          if (!download.body) throw new HttpError(502, "The Modrinth download was empty.");
+          const body = download.body;
+          const chunks = async function* () { for await (const chunk of body) yield Buffer.from(chunk); };
+          const target = connection.sftp.createWriteStream(temporary, { flags: "wx", mode: 0o660 });
+          target.once("open", () => { staged = true; });
+          await pipeline(Readable.from(chunks()), verifyModrinthFile(file), target);
+        },
+        async state() { return (await execute(server, key, "status")).trim(); },
+        async stop() {
+          await client.query("INSERT INTO modrinth_restart_pending(server_id) VALUES($1)", [server.id]);
+          restartRecorded = true;
+          await execute(server, key, "stop");
+        },
+        async commit() {
+          if (await safePath(connection.sftp, filename, true)) throw new HttpError(409, "That JAR appeared during installation; it was not overwritten.");
+          await action((callback) => connection.sftp.rename(temporary, filename, callback));
+          committed = true;
+        },
+        async cleanup() {
+          try {
+            if (staged && !committed && await exists(connection.sftp, temporary)) await action((callback) => connection.sftp.unlink(temporary, callback));
+          } finally { clearTimeout(timer); connection.sftp.end(); connection.client.end(); }
+        },
+        async start() {
+          if (!restartRecorded) return;
+          await execute(server, key, "start");
+          await client.query("DELETE FROM modrinth_restart_pending WHERE server_id=$1", [server.id]);
+        },
+      });
+      console.info("Modrinth JAR installed:", { serverId: server.id, actorId: req.user!.id, projectId: req.body.projectId });
+      return { installed: true, filename: file.filename, version: file.version, ...result };
+    }, database);
+  }));
   router.get("/metrics", route(async (_req, server) => {
     const metrics: unknown = JSON.parse(await executeConsole(server, decrypt(server.encrypted_ssh_key), "metrics"));
     if (!object(metrics) || typeof metrics.invocation !== "string" || typeof metrics.sampledAtMs !== "number" ||
@@ -289,11 +631,14 @@ export function createHostingManagement(database: Pool, decrypt: (value: string)
     let players: { online: number; max: number } | null = null;
     let playersError: string | null = null;
     if (metrics.state === "active") {
-      if (!process.env.VELOCITY_STATUS_HOST) playersError = "Velocity status connection is not configured.";
-      else try { players = await minecraftStatus(process.env.VELOCITY_STATUS_HOST, Number(process.env.VELOCITY_STATUS_PORT || 37001), server.address); }
+      try {
+        const target = playerStatusTarget(server);
+        players = await minecraftStatus(target.host, target.port, server.address);
+      }
       catch (error) {
         console.error("Minecraft player status failed:", server.id, error instanceof Error ? error.message : "Unknown error");
-        playersError = "Player status is temporarily unavailable.";
+        playersError = error instanceof Error && error.message === "Velocity status connection is not configured." ?
+          error.message : "Player status is temporarily unavailable.";
       }
     }
     return { ...metrics, cpuUsageNs: undefined, sampledAtMs: undefined, invocation: undefined, cpuPercent, players, playersError };
@@ -352,13 +697,185 @@ export function createHostingManagement(database: Pool, decrypt: (value: string)
     return { ip, expiresAt: req.body.enabled ? expiresAt.toISOString() : null };
   }));
 
+  interface ZipUpload {
+    id: string; server_id: string; owner_id: string; session_hash: string; destination: string;
+    size: string; offset_bytes: string; overwrite_existing: boolean;
+  }
+  const zipId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+  const zipStage = (upload: ZipUpload) => path.posix.join(path.posix.dirname(upload.destination), ".blockhost-upload-" + upload.id);
+  const stagedStats = async (sftp: SFTPWrapper, filename: string) => {
+    try { return await safePath(sftp, filename, true); }
+    catch (error) {
+      if (error instanceof HttpError && error.status === 404) return undefined;
+      throw error;
+    }
+  };
+
+  router.post("/files/uploads", guard, route(async (req, server) => {
+    const destination = filePath(req.body?.path);
+    const size: unknown = req.body?.size;
+    if (destination === "/" || !/\.zip$/i.test(destination) || typeof req.body?.requestId !== "string" ||
+        !zipId.test(req.body.requestId) || !Number.isSafeInteger(size) ||
+        Number(size) < 1 || Number(size) > zipUploadLimit || typeof req.body?.overwrite !== "boolean") {
+      throw new HttpError(400, "Provide a ZIP file of at most 1 GiB and an overwrite choice.");
+    }
+    const client = await database.connect();
+    let connection: { client: Client; sftp: SFTPWrapper } | undefined;
+    const timer = setTimeout(() => connection?.client.destroy(), 120000);
+    timer.unref();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["hosted-zip-upload-budget"]);
+      const existing = (await client.query<ZipUpload>("SELECT * FROM hosted_zip_uploads WHERE request_id=$1", [req.body.requestId])).rows[0];
+      if (existing) {
+        if (existing.server_id !== server.id || existing.owner_id !== req.user!.id || existing.session_hash !== sessionHash(req.sessionID) ||
+            existing.destination !== destination || Number(existing.size) !== Number(size) || (existing.overwrite_existing && !req.body.overwrite)) {
+          throw new HttpError(409, "ZIP upload request ID is already in use.");
+        }
+        await client.query("COMMIT");
+        return { id: existing.id, offset: Number(existing.offset_bytes) };
+      }
+      const used = Number((await client.query<{ bytes: string }>("SELECT COALESCE(SUM(size),0)::text AS bytes FROM hosted_zip_uploads")).rows[0].bytes);
+      if (!Number.isSafeInteger(used) || used + Number(size) > zipUploadBudget) throw new HttpError(503, "ZIP upload staging is full. Try again later.");
+      if ((await client.query("SELECT 1 FROM hosted_zip_uploads WHERE server_id=$1 AND destination=$2", [server.id, destination])).rows.length) {
+        throw new HttpError(409, "An upload to this path is already in progress.");
+      }
+      connection = await requireGateway().open(server, decrypt(server.encrypted_ssh_key));
+      const current = await safePath(connection.sftp, destination, true);
+      if (current && !current.isFile()) throw new HttpError(400, "Cannot overwrite a folder or special file.");
+      if (current && !req.body.overwrite) throw new HttpError(409, "The file already exists. Confirm overwrite first.");
+      const id = randomUUID();
+      await client.query(`INSERT INTO hosted_zip_uploads
+        (id,request_id,server_id,owner_id,session_hash,destination,size,overwrite_existing) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [id, req.body.requestId, server.id, req.user!.id, sessionHash(req.sessionID), destination, size, Boolean(current)]);
+      await client.query("COMMIT");
+      return { id, offset: 0 };
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch (rollbackError) { console.error("ZIP upload reservation rollback failed:", rollbackError); }
+      throw error;
+    } finally { clearTimeout(timer); connection?.sftp.end(); connection?.client.end(); client.release(); }
+  }));
+
+  router.put("/files/uploads/:uploadId", guard, route(async (req, server) => {
+    const id = req.params.uploadId, offsetText = req.query.offset, lengthText = req.get("Content-Length");
+    if (!zipId.test(id) || typeof offsetText !== "string" || !/^(?:0|[1-9]\d*)$/.test(offsetText) ||
+        !lengthText || !/^[1-9]\d*$/.test(lengthText)) throw new HttpError(400, "Provide a valid ZIP chunk and offset.");
+    const offset = Number(offsetText), length = Number(lengthText);
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || length > zipChunkLimit) throw new HttpError(400, "Invalid ZIP chunk size.");
+    const client = await database.connect();
+    let connection: { client: Client; sftp: SFTPWrapper } | undefined;
+    const timer = setTimeout(() => connection?.client.destroy(), 120000);
+    timer.unref();
+    try {
+      await client.query("BEGIN");
+      const upload = (await client.query<ZipUpload>(`SELECT * FROM hosted_zip_uploads
+        WHERE id=$1 AND server_id=$2 AND owner_id=$3 AND session_hash=$4 FOR UPDATE`,
+      [id, server.id, req.user!.id, sessionHash(req.sessionID)])).rows[0];
+      if (!upload) throw new HttpError(404, "ZIP upload not found. Check the destination before retrying.");
+      if (Number(upload.offset_bytes) !== offset || offset + length > Number(upload.size)) throw new HttpError(409, "ZIP upload position changed. Check the destination before retrying.");
+      connection = await requireGateway().open(server, decrypt(server.encrypted_ssh_key));
+      const sftp = connection.sftp, staged = zipStage(upload);
+      const stagedStats = await safePath(sftp, staged, true);
+      if (stagedStats && (!stagedStats.isFile() || stagedStats.size < offset)) throw new HttpError(409, "The staged ZIP file changed.");
+      if (!stagedStats && offset !== 0) throw new HttpError(409, "The staged ZIP file is missing. Check the destination before retrying.");
+      if (stagedStats && stagedStats.size !== offset) await action(callback => sftp.setstat(staged, { size: offset }, callback));
+      let bytes = 0;
+      const counter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          bytes += chunk.length;
+          callback(bytes > length ? new HttpError(413, "ZIP chunk exceeds its declared size.") : null, chunk);
+        },
+        flush(callback) { callback(bytes === length ? undefined : new HttpError(400, "ZIP chunk was truncated.")); },
+      });
+      await pipeline(req, counter, sftp.createWriteStream(staged, { flags: stagedStats ? "r+" : "wx", start: offset, mode: 0o660 }));
+      const nextOffset = offset + length;
+      if (nextOffset === Number(upload.size)) {
+        const current = await safePath(sftp, upload.destination, true);
+        if (current && !current.isFile()) throw new HttpError(409, "The destination is no longer a regular file.");
+        if (current && !upload.overwrite_existing) throw new HttpError(409, "A file appeared at the destination. Check it before retrying.");
+        await action(callback => sftp.rename(staged, upload.destination, callback));
+        await client.query("DELETE FROM hosted_zip_uploads WHERE id=$1", [id]);
+      } else {
+        await client.query("UPDATE hosted_zip_uploads SET offset_bytes=$2,updated_at=NOW() WHERE id=$1", [id, nextOffset]);
+      }
+      await client.query("COMMIT");
+      if (nextOffset === Number(upload.size)) console.info("Hosted ZIP uploaded:", { serverId: server.id, actorId: req.user!.id });
+      return { id, offset: nextOffset, complete: nextOffset === Number(upload.size) };
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch (rollbackError) { console.error("ZIP upload chunk rollback failed:", rollbackError); }
+      throw error;
+    } finally { clearTimeout(timer); connection?.sftp.end(); connection?.client.end(); client.release(); }
+  }));
+
+  router.delete("/files/uploads/:uploadId", guard, route(async (req, server) => {
+    if (!zipId.test(req.params.uploadId)) throw new HttpError(400, "Invalid ZIP upload ID.");
+    const client = await database.connect();
+    let connection: { client: Client; sftp: SFTPWrapper } | undefined;
+    const timer = setTimeout(() => connection?.client.destroy(), 120000);
+    timer.unref();
+    try {
+      await client.query("BEGIN");
+      const upload = (await client.query<ZipUpload>(`SELECT * FROM hosted_zip_uploads
+        WHERE id=$1 AND server_id=$2 AND owner_id=$3 AND session_hash=$4 FOR UPDATE`,
+      [req.params.uploadId, server.id, req.user!.id, sessionHash(req.sessionID)])).rows[0];
+      if (!upload) throw new HttpError(404, "ZIP upload not found. Check the destination before retrying.");
+      connection = await requireGateway().open(server, decrypt(server.encrypted_ssh_key));
+      const staged = zipStage(upload);
+      const stats = await stagedStats(connection.sftp, staged);
+      if (stats && !stats.isFile()) throw new HttpError(409, "The staged ZIP path is not a regular file.");
+      if (stats) await action(callback => connection!.sftp.unlink(staged, callback));
+      await client.query("DELETE FROM hosted_zip_uploads WHERE id=$1", [upload.id]);
+      await client.query("COMMIT");
+      return { cancelled: true };
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch (rollbackError) { console.error("ZIP upload cancellation rollback failed:", rollbackError); }
+      throw error;
+    } finally { clearTimeout(timer); connection?.sftp.end(); connection?.client.end(); client.release(); }
+  }));
+
+  async function cleanupZipUploads(): Promise<void> {
+    for (let count = 0; count < 10; count++) {
+      const client = await database.connect();
+      let connection: { client: Client; sftp: SFTPWrapper } | undefined;
+      const timer = setTimeout(() => connection?.client.destroy(), 120000);
+      timer.unref();
+      try {
+        await client.query("BEGIN");
+        const upload = (await client.query<ZipUpload>(`SELECT * FROM hosted_zip_uploads
+          WHERE updated_at < NOW() - INTERVAL '24 hours' ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1`)).rows[0];
+        if (!upload) { await client.query("COMMIT"); return; }
+        const server = (await client.query<HostedServer>("SELECT * FROM hosted_servers WHERE id=$1", [upload.server_id])).rows[0];
+        if (server) {
+          if (!allowedHosts.has(server.ssh_host)) throw new Error("Cannot clean up a ZIP upload for an unapproved host.");
+          connection = await requireGateway().open(server, decrypt(server.encrypted_ssh_key));
+          const staged = zipStage(upload), stats = await stagedStats(connection.sftp, staged);
+          if (stats && !stats.isFile()) throw new Error("Staged ZIP path is not a regular file.");
+          if (stats) await action(callback => connection!.sftp.unlink(staged, callback));
+        }
+        await client.query("DELETE FROM hosted_zip_uploads WHERE id=$1", [upload.id]);
+        await client.query("COMMIT");
+      } catch (error) {
+        try { await client.query("ROLLBACK"); } catch (rollbackError) { console.error("ZIP upload cleanup rollback failed:", rollbackError); }
+        throw error;
+      } finally { clearTimeout(timer); connection?.sftp.end(); connection?.client.end(); client.release(); }
+    }
+  }
+
   const files: RequestHandler = async (req, res, next) => {
     let connection: { client: Client; sftp: SFTPWrapper } | undefined;
+    const extracting = req.method === "POST" && req.body?.operation === "unzip";
+    let extractingServer: string | undefined;
+    let heartbeat: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
-      if (!res.headersSent) res.status(504).json({ error: "File operation timed out. Use SFTP for longer transfers." });
+      if (extracting && res.headersSent && !res.writableEnded) res.end(JSON.stringify({
+        operationError: "ZIP extraction timed out. Server files may be incomplete; check them before retrying.", status: 504,
+      }));
+      else if (!res.headersSent) res.status(504).json({ error: extracting ?
+        "ZIP extraction timed out. Server files may be incomplete; check them before retrying." :
+        "File operation timed out. Use SFTP for longer transfers." });
       else res.destroy(new Error("File transfer timed out."));
       connection?.client.destroy();
-    }, 120000);
+    }, extracting ? 30 * 60 * 1000 : 120000);
     timer.unref();
     try {
       const server: HostedServer = res.locals.hostedServer;
@@ -444,30 +961,65 @@ export function createHostingManagement(database: Pool, decrypt: (value: string)
           const destination = filePath(value.destination);
           if (destination === "/" || await safePath(sftp, destination, true)) throw new HttpError(409, "The destination already exists.");
           await action((callback) => sftp.rename(source, destination, callback));
-        } else throw new HttpError(400, "Choose mkdir, rename, or delete.");
+        } else if (value.operation === "unzip") {
+          if (activeZipExtractions.has(server.id) || activeZipExtractions.size >= 4) {
+            throw new HttpError(409, "ZIP extraction is already running or the extraction limit is reached. Try again later.");
+          }
+          activeZipExtractions.add(server.id);
+          extractingServer = server.id;
+          res.setHeader("Content-Type", "application/json");
+          res.setHeader("Cache-Control", "no-store, no-transform");
+          res.write(" \n");
+          heartbeat = setInterval(() => { if (!res.writableEnded) res.write(" \n"); }, 15000);
+          heartbeat.unref();
+          res.once("close", () => { if (!res.writableEnded) connection?.client.destroy(); });
+          await extractZip(sftp, source, value.conflict);
+        } else throw new HttpError(400, "Choose mkdir, rename, delete, or unzip.");
         console.info("Hosted file operation:", { serverId: server.id, actorId: req.user!.id, operation: value.operation });
-        res.json({ updated: true });
+        if (extracting) res.end(JSON.stringify({ updated: true }));
+        else res.json({ updated: true });
       }
     } catch (error) {
       if (res.writableEnded) return;
-      if (res.headersSent) { res.destroy(error instanceof Error ? error : undefined); return; }
+      if (res.headersSent) {
+        if (extracting && !res.destroyed) {
+          if (!(error instanceof HttpError)) console.error("ZIP extraction failed:", error instanceof Error ? error.message : "Unknown error");
+          res.end(JSON.stringify({ operationError: error instanceof HttpError ? error.message : "ZIP extraction failed. Check the connection and permissions.", status: error instanceof HttpError ? error.status : 502 }));
+        } else res.destroy(error instanceof Error ? error : undefined);
+        return;
+      }
       if (error instanceof HttpError) res.status(error.status).json({ error: error.message });
       else {
         console.error("Hosted file operation failed:", error instanceof Error ? error.message : "Unknown error");
         res.status(502).json({ error: "File operation failed. Check the connection, permissions, and whether the folder is empty." });
       }
-    } finally { clearTimeout(timer); connection?.sftp.end(); connection?.client.end(); }
+    } finally {
+      clearTimeout(timer);
+      if (heartbeat) clearInterval(heartbeat);
+      if (extractingServer) activeZipExtractions.delete(extractingServer);
+      connection?.sftp.end(); connection?.client.end();
+    }
   };
   router.get("/files", files);
   router.get("/files/content", files);
   router.put("/files/content", guard, files);
   router.post("/files", guard, files);
   let timer: NodeJS.Timeout | undefined;
+  let zipCleaning = false;
   return {
     router,
     start() {
-      if (!gateway || timer) return;
-      const sync = () => accessTransaction().catch((error: unknown) => console.error("SFTP access synchronization failed:", error instanceof Error ? error.message : "Unknown error"));
+      if (timer) return;
+      const sync = () => {
+        if (gateway) void accessTransaction().catch((error: unknown) => console.error("SFTP access synchronization failed:", error instanceof Error ? error.message : "Unknown error"));
+        if (gateway && !zipCleaning) {
+          zipCleaning = true;
+          void cleanupZipUploads().catch((error: unknown) => console.error("ZIP upload cleanup failed:", error instanceof Error ? error.message : "Unknown error"))
+            .finally(() => { zipCleaning = false; });
+        }
+        void recoverModrinthRestarts(database, decrypt, allowedHosts, modrinthServices?.execute)
+          .catch((error: unknown) => console.error("Modrinth restart recovery failed:", error instanceof Error ? error.message : "Unknown error"));
+      };
       void sync();
       timer = setInterval(sync, 30000);
       timer.unref();

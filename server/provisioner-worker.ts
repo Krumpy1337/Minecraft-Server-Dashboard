@@ -7,14 +7,17 @@ import { utils } from "ssh2";
 import { HostedServer } from "./hosted-servers";
 import { gatewayUser, SftpGateway } from "./hosting-management";
 import { minecraftStatus } from "./minecraft-status";
-import { addressPool, creationInput, enforcePlan, Plan, ProvisioningJob } from "./provisioning";
-import { Cloudflare, delay, Proxmox, provisionSsh, record, required, selectNode, velocityRoute } from "./provisioning-provider";
+import { addressPool, creationInput, enforcePlan, Plan, ProvisioningJob, ServerSoftware, usesDirectGateway } from "./provisioning";
+import { Cloudflare, delay, installCustom, installCustomZip, installForge, installPurpur, installSpigot, installVanilla, prepareProvisionedGuest, Proxmox, provisionSsh, record, required, selectNode, velocityRoute } from "./provisioning-provider";
+import { availableTcpPort, readTcpGatewayConfig, tcpGatewayRoute, tcpRoutes } from "./tcp-gateway";
 import { DeletionJob } from "./deletions";
-import { assertDeletionIdentity, deleteServerResources, DeletionTarget, isDeletionTarget } from "./deletion-worker";
+import { assertDeletionIdentity, deleteServerResources, DeletionTarget, isDeletionTarget, protectedInfrastructureVmids } from "./deletion-worker";
+import { captureProvisioningDiagnostics } from "./provisioning-diagnostics";
 
 interface Journal {
   id: string; ip: string; vmid: number; node: string; maintenance: utils.KeyPairReturn; console: utils.KeyPairReturn;
   fingerprint?: string; route?: boolean; dns?: boolean; sftp?: boolean; completed?: boolean; cleaned?: boolean;
+  directPort?: number;
 }
 const database = new Pool({ connectionString: required("DATABASE_URL"), max: 4 });
 const pve = new Proxmox();
@@ -51,6 +54,7 @@ function isJournal(value: unknown): value is Journal {
     if (!record(pair) || typeof pair.private !== "string" || typeof pair.public !== "string") return false;
   }
   return (value.fingerprint === undefined || typeof value.fingerprint === "string") &&
+    (value.directPort === undefined || (Number.isInteger(value.directPort) && Number(value.directPort) >= 60000 && Number(value.directPort) <= 61000)) &&
     ["route", "dns", "sftp", "completed", "cleaned"].every((key) => value[key] === undefined || typeof value[key] === "boolean");
 }
 function load(id: string): Journal | undefined {
@@ -66,11 +70,11 @@ function encrypt(key: string) {
   const body = Buffer.concat([cipher.update(key, "utf8"), cipher.final()]);
   return `v1:${iv.toString("base64url")}:${cipher.getAuthTag().toString("base64url")}:${body.toString("base64url")}`;
 }
-function hosted(job: ProvisioningJob, state: Journal): HostedServer {
+function hosted(job: ProvisioningJob, state: Journal, software: ServerSoftware): HostedServer {
   if (!state.fingerprint) throw new Error("Backend identity is not verified.");
-  return { id: job.id, owner_discord_id: job.owner_discord_id, name: job.name, software: "Paper", version: "26.3",
+  return { id: job.id, owner_discord_id: job.owner_discord_id, name: job.name, software, version: software === "Custom" || software === "CustomZip" ? "Unknown" : "26.3",
     address: job.hostname, vmid: state.vmid, vcpus: job.vcpus, ram_mb: job.ram_mb, disk_gb: job.disk_gb,
-    ssh_host: state.ip, ssh_host_fingerprint: state.fingerprint, encrypted_ssh_key: encrypt(state.console.private) };
+    direct_port: state.directPort ?? null, ssh_host: state.ip, ssh_host_fingerprint: state.fingerprint, encrypted_ssh_key: encrypt(state.console.private) };
 }
 async function stage(job: ProvisioningJob, text: string) {
   await database.query("UPDATE provisioning_jobs SET stage=$2,updated_at=NOW() WHERE id=$1 AND status='running'", [job.id, text]);
@@ -94,7 +98,11 @@ async function cleanup(job: ProvisioningJob, state: Journal | undefined): Promis
   };
   if (state) {
     if (state.dns) await attempt("DNS", () => dns.remove(job.hostname, job.id));
-    if (state.route) await attempt("Velocity route", () => velocityRoute(pve, "bh-" + job.id, job.hostname, state.ip, true));
+    if (state.route) await attempt(state.directPort ? "TCP gateway route" : "Velocity route", () => {
+      if (usesDirectGateway(job.software) && state.directPort === undefined) throw new Error("Missing direct gateway route identity.");
+      return state.directPort ? tcpGatewayRoute(pve, 128, { id: state.id, ip: state.ip, port: state.directPort }, true) :
+        velocityRoute(pve, "bh-" + job.id, job.hostname, state.ip, true);
+    });
     if (state.sftp) await attempt("SFTP accounts", async () => {
       const token = await gateway.token();
       await removeGatewayUser(job.id, token);
@@ -130,20 +138,30 @@ async function fail(job: ProvisioningJob, state: Journal | undefined, interrupte
     [job.id, cleaned ? "Failed; allocated resources cleaned up" : "Failed; operator cleanup required",
       message + (cleaned ? " No server was registered." : " Resources remain reserved for operator recovery."), cleaned]);
 }
-async function allocate(job: ProvisioningJob, node: string): Promise<Journal> {
+async function allocate(job: ProvisioningJob, node: string, software: ServerSoftware): Promise<Journal> {
   const registered = (await database.query<{ ssh_host: string }>(
     "SELECT ssh_host FROM hosted_servers WHERE ssh_host=ANY($1::text[])", [addresses])).rows;
   const occupied = new Set(registered.map((server) => server.ssh_host));
+  const ports = new Set<number>();
   for (const filename of readdirSync(stateDirectory)) {
     if (!/^[a-f0-9-]{36}\.json$/.test(filename)) continue;
     const state = load(filename.slice(0, -5));
-    if (state && !state.cleaned) occupied.add(state.ip);
+    if (state && !state.cleaned) {
+      occupied.add(state.ip);
+      if (state.directPort !== undefined) ports.add(state.directPort);
+    }
   }
   const ip = addresses.find((value) => !occupied.has(value));
   if (!ip) throw new Error("The reserved backend address pool is full.");
+  let directPort: number | undefined;
+  if (usesDirectGateway(software)) {
+    const config = await readTcpGatewayConfig(pve, 128);
+    for (const route of tcpRoutes(config.source)) ports.add(route.port);
+    directPort = availableTcpPort(ports);
+  }
   const id = Number(await pve.call("GET", "/cluster/nextid"));
   if (!Number.isInteger(id) || id < 100 || [pve.template, velocityId, 9000].includes(id)) throw new Error("Invalid new VM ID.");
-  const state: Journal = { id: job.id, vmid: id, ip, node,
+  const state: Journal = { id: job.id, vmid: id, ip, node, ...(directPort === undefined ? {} : { directPort }),
     maintenance: utils.generateKeyPairSync("ed25519", { comment: "blockhost-maintenance-" + job.id }),
     console: utils.generateKeyPairSync("ed25519", { comment: "blockhost-console-" + job.id }),
   };
@@ -156,7 +174,21 @@ async function run(job: ProvisioningJob) {
     await stage(job, "Validating plan, capacity and hostname");
     if (!(job.eula_accepted_at instanceof Date) || !Number.isFinite(job.eula_accepted_at.getTime())) throw new Error("Missing recorded EULA acceptance.");
     const input = creationInput({ requestId: job.request_id, name: job.name, slug: job.hostname.slice(0, -(domain.length + 1)),
-      vcpus: job.vcpus, ramMb: job.ram_mb, diskGb: job.disk_gb, eulaAccepted: true });
+      vcpus: job.vcpus, ramMb: job.ram_mb, diskGb: job.disk_gb, software: job.software, eulaAccepted: true });
+    let customUpload: { id: string; size: number; sha256: string } | undefined;
+    if (input.software === "Custom" || input.software === "CustomZip") {
+      if (!job.custom_upload_id) throw new Error("Custom JAR ownership record is missing.");
+      const upload = (await database.query<{ id: string; size: number; sha256: string | null; uploaded_bytes: number; kind: string }>(
+        `SELECT id,size::int,sha256,uploaded_bytes::int,kind FROM custom_jar_uploads
+         WHERE id=$1 AND job_id=$2 AND owner_discord_id=$3 AND request_id=$4`,
+        [job.custom_upload_id, job.id, job.owner_discord_id, job.request_id])).rows[0];
+      if (!upload || !upload.sha256 || !/^[a-f0-9]{64}$/.test(upload.sha256) || upload.size !== upload.uploaded_bytes ||
+          upload.kind !== (input.software === "CustomZip" ? "zip" : "jar") ||
+          (input.software === "CustomZip" && !job.custom_jar_entry)) {
+        throw new Error("Custom JAR ownership or integrity is not verified.");
+      }
+      customUpload = { id: upload.id, size: upload.size, sha256: upload.sha256 };
+    } else if (job.custom_upload_id) throw new Error("Unexpected custom JAR ownership record.");
     if (job.hostname !== input.slug + "." + domain) throw new Error("Job hostname is outside the configured domain.");
     const plan = (await database.query<Plan>("SELECT p.* FROM discord_accounts a JOIN service_plans p ON p.id=a.plan_id WHERE a.discord_id=$1", [job.owner_discord_id])).rows[0];
     const used = (await database.query<{ count: number }>(`SELECT
@@ -169,7 +201,8 @@ async function run(job: ProvisioningJob) {
     const templateNode = await pve.vmNode(pve.template);
     const template = await pve.config(pve.template, templateNode);
     if (template.template !== 1 || template.name !== "blockhost-paper-template-v1") throw new Error("The prepared Paper template is not available.");
-    state = await allocate(job, placement.node);
+    state = await allocate(job, placement.node, input.software);
+    if (usesDirectGateway(input.software) && state.directPort === undefined) throw new Error("Missing reserved direct gateway port.");
     await stage(job, "Cloning a private Minecraft VM on " + state.node);
     await pve.task(await pve.call("POST", pve.path(pve.template, templateNode) + "/clone", { newid: state.vmid, name: "bh-" + job.id,
       description: "Blockhost job " + job.id, full: 1, storage: pve.storage, pool: pve.pool, target: state.node }));
@@ -185,18 +218,9 @@ async function run(job: ProvisioningJob) {
     if (job.disk_gb > 32) await pve.call("PUT", pve.path(state.vmid, state.node) + "/resize", { disk: "ide0", size: `+${job.disk_gb - 32}G` });
     await pve.task(await pve.call("POST", pve.path(state.vmid, state.node) + "/status/start"));
     await stage(job, "Waiting for Cloud-Init and verified SSH identity");
-    for (let attempt = 0; attempt < 90; attempt++) {
-      try {
-        const output = await pve.guest(state.vmid, "test -f /var/lib/cloud/instance/boot-finished && ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256", state.node);
-        const fingerprint = output.match(/SHA256:([A-Za-z0-9+/]{43})/);
-        if (!fingerprint) throw new Error("Guest identity was not returned.");
-        state.fingerprint = fingerprint[1]; save(state); break;
-      } catch {
-        if (attempt === 89) throw new Error("Guest initialization did not complete.");
-        await delay(3000);
-      }
-    }
-    if (!state.fingerprint) throw new Error("Guest identity is unavailable.");
+    state.fingerprint = await prepareProvisionedGuest(pve, state.vmid, state.node,
+      () => stage(job, "Rebooting VM after Cloud-Init kernel update"));
+    save(state);
     await stage(job, "Configuring Paper, private SFTP and restricted console");
     await provisionSsh(state.ip, state.fingerprint, state.maintenance.private, {
       jobId: job.id, eulaAccepted: true, eulaAcceptedAt: job.eula_accepted_at.toISOString(),
@@ -204,32 +228,67 @@ async function run(job: ProvisioningJob) {
       websiteIp: required("HOSTING_WEBSITE_IP"), sftpIp: required("SFTP_GATEWAY_HOST"), velocityIp: required("VELOCITY_STATUS_HOST"),
       forwardingSecret: required("HOSTING_FORWARDING_SECRET"),
     });
-    const server = hosted(job, state);
+    if (input.software === "Purpur") {
+      await stage(job, "Installing and verifying Purpur 26.3");
+      await installPurpur(pve, state.vmid, state.node);
+    }
+    if (input.software === "Vanilla") {
+      await stage(job, "Installing and verifying Vanilla 26.3");
+      await installVanilla(pve, state.vmid, state.node, required("VELOCITY_STATUS_HOST"));
+    }
+    if (input.software === "Forge") {
+      await stage(job, "Installing and verifying Forge 26.3");
+      await installForge(pve, state.vmid, state.node, required("VELOCITY_STATUS_HOST"));
+    }
+    if (input.software === "Spigot") {
+      await stage(job, "Building and verifying Spigot 26.3");
+      await installSpigot(pve, state.vmid, state.node, required("VELOCITY_STATUS_HOST"));
+    }
+    if (input.software === "Custom") {
+      if (!customUpload || !state.fingerprint) throw new Error("Custom JAR or backend identity is missing.");
+      await stage(job, "Installing and verifying your custom JAR");
+      await installCustom(pve, state.vmid, state.node, required("VELOCITY_STATUS_HOST"),
+        required("HOSTING_CUSTOM_JAR_DIR"), customUpload,
+        { id: state.id, ip: state.ip, fingerprint: state.fingerprint, key: state.maintenance.private });
+    }
+    if (input.software === "CustomZip") {
+      if (!customUpload || !state.fingerprint || !job.custom_jar_entry) throw new Error("Custom ZIP or backend identity is missing.");
+      await stage(job, "Installing and verifying your custom ZIP server");
+      await installCustomZip(pve, state.vmid, state.node, required("VELOCITY_STATUS_HOST"),
+        required("HOSTING_CUSTOM_JAR_DIR"), customUpload, job.custom_jar_entry,
+        { id: state.id, ip: state.ip, fingerprint: state.fingerprint, key: state.maintenance.private });
+    }
+    const server = hosted(job, state, input.software);
     await stage(job, "Creating isolated file gateway accounts");
     state.sftp = true; save(state);
     const token = await gateway.token();
     await gateway.request("POST", "/users", gatewayUser(server, state.console.private, [state.console.public], true), token);
     await gateway.request("POST", "/users", gatewayUser(server, state.console.private, [], false), token);
-    await stage(job, "Adding Velocity route without restarting existing servers");
+    await stage(job, state.directPort ? "Adding direct TCP route" : "Adding Velocity route without restarting existing servers");
     state.route = true; save(state);
-    await velocityRoute(pve, "bh-" + job.id, job.hostname, state.ip);
-    await stage(job, "Verifying the routed Paper server");
+    if (state.directPort) await tcpGatewayRoute(pve, 128, { id: state.id, ip: state.ip, port: state.directPort });
+    else await velocityRoute(pve, "bh-" + job.id, job.hostname, state.ip);
+    await stage(job, `Verifying the routed ${input.software} server`);
     for (let attempt = 0; attempt < 90; attempt++) {
-      try { await minecraftStatus(required("VELOCITY_STATUS_HOST"), Number(required("VELOCITY_STATUS_PORT")), job.hostname, job.hostname); break; }
-      catch { if (attempt === 89) throw new Error("Routed Minecraft readiness check failed."); await delay(2000); }
+      try { await minecraftStatus(state.directPort ? "10.0.0.17" : required("VELOCITY_STATUS_HOST"),
+        state.directPort ?? Number(required("VELOCITY_STATUS_PORT")), job.hostname, job.hostname); break; }
+      catch (error) {
+        if (attempt === 89) throw new Error("Routed Minecraft readiness check failed.", { cause: error });
+        await delay(2000);
+      }
     }
     await stage(job, "Publishing DNS and registering your server");
     state.dns = true; save(state);
     await dns.create("A", job.hostname, job.id);
-    await dns.create("SRV", job.hostname, job.id);
+    await dns.create("SRV", job.hostname, job.id, state.directPort);
     const client = await database.connect();
     try {
       await client.query("BEGIN");
       await client.query(`INSERT INTO hosted_servers
-        (id,owner_discord_id,name,software,version,address,vmid,vcpus,ram_mb,disk_gb,ssh_host,ssh_host_fingerprint,encrypted_ssh_key)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, [
+        (id,owner_discord_id,name,software,version,address,vmid,vcpus,ram_mb,disk_gb,ssh_host,ssh_host_fingerprint,encrypted_ssh_key,direct_port)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, [
         server.id, server.owner_discord_id, server.name, server.software, server.version, server.address,
-        server.vmid, server.vcpus, server.ram_mb, server.disk_gb, server.ssh_host, server.ssh_host_fingerprint, server.encrypted_ssh_key,
+        server.vmid, server.vcpus, server.ram_mb, server.disk_gb, server.ssh_host, server.ssh_host_fingerprint, server.encrypted_ssh_key, server.direct_port,
       ]);
       await client.query("UPDATE provisioning_jobs SET status='completed',stage='Ready',updated_at=NOW() WHERE id=$1", [job.id]);
       await client.query("COMMIT");
@@ -240,7 +299,17 @@ async function run(job: ProvisioningJob) {
     state.completed = true; save(state);
     console.info("Minecraft server provisioned:", { jobId: job.id, vmid: state.vmid, node: state.node });
   } catch (error) {
-    console.error("Provisioning failed:", { jobId: job.id, reason: error instanceof Error ? error.message : "Unknown error" });
+    console.error("Provisioning failed:", { jobId: job.id, reason: error instanceof Error ? error.message : "Unknown error",
+      ...(error instanceof Error && error.cause instanceof Error ? { cause: error.cause.message } : {}) });
+    if (state) {
+      try {
+        await captureProvisioningDiagnostics(pve, stateDirectory, state);
+        console.info("Private provisioning diagnostics saved:", { jobId: job.id });
+      } catch (diagnosticError) {
+        console.error("Provisioning diagnostics unavailable:", { jobId: job.id,
+          reason: diagnosticError instanceof Error ? diagnosticError.message : "Unknown error" });
+      }
+    }
     await fail(job, state, false);
   }
 }
@@ -259,7 +328,9 @@ async function deletionTarget(server: HostedServer): Promise<DeletionTarget> {
       if (!state.fingerprint) throw new Error("Private backend identity is missing.");
       const original = (await database.query<ProvisioningJob>("SELECT * FROM provisioning_jobs WHERE id=$1", [server.id])).rows[0];
       if (!original || original.status !== "completed" || original.owner_discord_id !== server.owner_discord_id ||
-          original.hostname !== server.address) throw new Error("Original provisioning ownership is not verified.");
+          original.hostname !== server.address || original.software !== server.software ||
+          usesDirectGateway(original.software) !== (state.directPort !== undefined) ||
+          (server.direct_port ?? undefined) !== state.directPort) throw new Error("Original provisioning ownership is not verified.");
       const records: DeletionTarget["dnsRecords"] = [];
       for (const name of [server.address, "_minecraft._tcp." + server.address]) {
         for (const entry of await dns.records(name)) {
@@ -269,7 +340,8 @@ async function deletionTarget(server: HostedServer): Promise<DeletionTarget> {
       }
       target = { id: server.id, owner: server.owner_discord_id, hostname: server.address, ip: server.ssh_host,
         fingerprint: state.fingerprint, vmid: state.vmid, node: state.node,
-        vmName: "bh-" + server.id, vmDescription: "Blockhost job " + server.id, routeKey: "bh-" + server.id, dnsRecords: records };
+        vmName: "bh-" + server.id, vmDescription: "Blockhost job " + server.id, routeKey: "bh-" + server.id, dnsRecords: records,
+        ...(state.directPort === undefined ? {} : { directPort: state.directPort }) };
     }
   }
   if (!target) {
@@ -280,7 +352,7 @@ async function deletionTarget(server: HostedServer): Promise<DeletionTarget> {
     target = adopted.find(entry => entry.id === server.id);
   }
   if (!target) throw new Error("No private ownership record exists; no resources were deleted.");
-  assertDeletionIdentity(target, server, [9000, pve.template, velocityId, 115, 119]);
+  assertDeletionIdentity(target, server, [...protectedInfrastructureVmids, pve.template, velocityId]);
   savePrivate(filename, target);
   return target;
 }
@@ -294,8 +366,10 @@ async function runDeletion(job: DeletionJob) {
     if (!server || server.owner_discord_id !== job.owner_discord_id || server.address !== job.hostname) throw new Error("Registered server ownership changed.");
     const target = await deletionTarget(server);
     await deleteServerResources(server, target, { pve, dns, gateway, velocityId,
-      protectedVmids: [9000, pve.template, velocityId, 115, 119],
-      stage: updateStage, route: target => velocityRoute(pve, target.routeKey, target.hostname, target.ip, true) });
+      protectedVmids: [...protectedInfrastructureVmids, pve.template, velocityId],
+      stage: updateStage, route: target => target.directPort ?
+        tcpGatewayRoute(pve, 128, { id: target.id, ip: target.ip, port: target.directPort }, true) :
+        velocityRoute(pve, target.routeKey, target.hostname, target.ip, true) });
     await updateStage("Removing registration and releasing resources");
     const client = await database.connect();
     try {

@@ -43,6 +43,8 @@ test("streamed uploads enforce the actual browser and editor byte limits across 
   const sink = () => new Writable({ write(_chunk, _encoding, callback) { callback(); } });
   await pipeline(Readable.from(Array(90).fill(megabyte)), uploadCounter(false), sink());
   await assert.rejects(pipeline(Readable.from([...Array(90).fill(megabyte), Buffer.alloc(1)]), uploadCounter(false), sink()), /size limit/);
+  await pipeline(Readable.from(Array(1024).fill(megabyte)), uploadCounter(false, true), sink());
+  await assert.rejects(pipeline(Readable.from([...Array(1024).fill(megabyte), Buffer.alloc(1)]), uploadCounter(false, true), sink()), /size limit/);
   await pipeline(Readable.from([Buffer.alloc(256 * 1024)]), uploadCounter(true), sink());
   await assert.rejects(pipeline(Readable.from([Buffer.alloc(256 * 1024), Buffer.alloc(1)]), uploadCounter(true), sink()), /size limit/);
 });

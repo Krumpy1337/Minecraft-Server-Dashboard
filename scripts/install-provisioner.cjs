@@ -141,10 +141,58 @@ COMMIT;`);
   run("/usr/bin/systemctl", ["is-active", "--quiet", "blockhost", "blockhost-provisioner"]);
   console.log("Deletion upgrade installed; credentials unchanged. No server deletion was requested.");
 }
+function prepareCustomUploads() {
+  const group = "blockhost-custom-jars", directory = "/var/lib/blockhost-custom-jars";
+  const table = run("/usr/sbin/runuser", ["-u", "postgres", "--", "/usr/bin/psql", "-At", "-d", "blockhost"],
+    "SELECT CASE WHEN to_regclass('public.custom_jar_uploads') IS NULL THEN 0 ELSE 1 END;");
+  if (table !== "1") throw new Error("Apply the custom JAR schema before preparing staging.");
+  const existing = spawnSync("/usr/bin/getent", ["group", group], { encoding: "utf8" });
+  if (existing.error || (existing.status !== 0 && existing.status !== 2)) throw new Error("Could not inspect the custom JAR staging group.");
+  if (existing.status === 2) run("/usr/sbin/groupadd", ["--system", group]);
+  const groupEntry = run("/usr/bin/getent", ["group", group]).split(":");
+  if (groupEntry.length !== 4 || groupEntry[0] !== group || !/^\d+$/.test(groupEntry[2]) || groupEntry[3]) {
+    throw new Error("Custom JAR staging group has unexpected members or identity.");
+  }
+  const uid = Number(run("/usr/bin/id", ["-u", "blockhost"])), gid = Number(groupEntry[2]);
+  if (fs.existsSync(directory)) {
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== uid || stat.gid !== gid || (stat.mode & 0o7777) !== 0o2770) {
+      throw new Error("Existing custom JAR staging directory has unexpected ownership or permissions.");
+    }
+  } else {
+    fs.mkdirSync(directory, { mode: 0o770 });
+    fs.chownSync(directory, uid, gid); fs.chmodSync(directory, 0o2770);
+  }
+  const dropin = `[Service]
+Environment=HOSTING_CUSTOM_JAR_DIR=${directory}
+SupplementaryGroups=${group}
+ReadWritePaths=${directory}
+`;
+  for (const service of ["blockhost", "blockhost-provisioner"]) {
+    const folder = `/etc/systemd/system/${service}.service.d`;
+    fs.mkdirSync(folder, { recursive: true, mode: 0o755 });
+    const folderStat = fs.lstatSync(folder);
+    if (!folderStat.isDirectory() || folderStat.isSymbolicLink() || folderStat.uid !== 0) throw new Error("Unexpected systemd drop-in directory.");
+    const file = folder + "/40-custom-jars.conf";
+    if (fs.existsSync(file)) {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== 0 || (stat.mode & 0o777) !== 0o644 ||
+          fs.readFileSync(file, "utf8") !== dropin) throw new Error("Unexpected existing custom JAR service configuration.");
+    } else fs.writeFileSync(file, dropin, { mode: 0o644, flag: "wx" });
+  }
+  run("/usr/sbin/runuser", ["-u", "postgres", "--", "/usr/bin/psql", "-v", "ON_ERROR_STOP=1", "-d", "blockhost"],
+    "GRANT SELECT ON public.custom_jar_uploads TO blockhost_provisioner;");
+  run("/usr/bin/systemctl", ["daemon-reload"]);
+  console.log("Custom JAR staging prepared. Restart the updated worker before enabling the updated website.");
+}
 function main() {
   if (process.getuid() !== 0) throw new Error("Run this installer as root on the Debian website host.");
   if (typeof parseEnv !== "function") throw new Error("Node.js with util.parseEnv is required.");
   const bundle = fs.realpathSync(process.argv[2] || ".");
+  if (process.argv[3] === "--prepare-custom-uploads") {
+    prepareCustomUploads();
+    return;
+  }
   if (process.argv[3] === "--upgrade-deletion") {
     upgradeDeletion(bundle);
     return;

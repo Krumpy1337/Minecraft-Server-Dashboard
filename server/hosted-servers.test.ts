@@ -3,7 +3,9 @@ import { once } from "node:events";
 import { AddressInfo } from "node:net";
 import test, { TestContext } from "node:test";
 import express from "express";
+import { Pool } from "pg";
 import { ConsoleOperation, createHostedServersRouter, HostedServer } from "./hosted-servers";
+import { playerStatusTarget } from "./hosting-management";
 
 const server: HostedServer = {
   id: "test-server", owner_discord_id: "owner", name: "Test", software: "Paper",
@@ -11,22 +13,43 @@ const server: HostedServer = {
   disk_gb: 32, ssh_host: "10.0.0.102", ssh_host_fingerprint: "private-fingerprint",
   encrypted_ssh_key: "encrypted-private-key",
 };
+test("player status follows each server's recorded gateway without changing existing proxy routes", (t) => {
+  const previousHost = process.env.VELOCITY_STATUS_HOST, previousPort = process.env.VELOCITY_STATUS_PORT;
+  t.after(() => {
+    if (previousHost === undefined) delete process.env.VELOCITY_STATUS_HOST; else process.env.VELOCITY_STATUS_HOST = previousHost;
+    if (previousPort === undefined) delete process.env.VELOCITY_STATUS_PORT; else process.env.VELOCITY_STATUS_PORT = previousPort;
+  });
+  process.env.VELOCITY_STATUS_HOST = "10.0.0.51";
+  process.env.VELOCITY_STATUS_PORT = "37001";
+  assert.deepEqual(playerStatusTarget(server), { host: "10.0.0.51", port: 37001 });
+  assert.deepEqual(playerStatusTarget({ ...server, direct_port: 60042 }), { host: "10.0.0.17", port: 60042 });
+  assert.throws(() => playerStatusTarget({ ...server, direct_port: 61001 }), /Invalid direct gateway port/);
+});
 
 async function harness(t: TestContext, output = "active\nMinecraft server output\n", fail = false, deletionStatus?: HostedServer["deletion_status"]) {
   const calls: Array<{ operation: ConsoleOperation; command?: string }> = [];
+  const database = new Pool();
+  t.mock.method(database, "query", async (sql: string, values?: unknown[]) => {
+    if (sql.includes("modrinth_restart_pending")) return { rows: [] };
+    return { rows: sql.includes("WHERE id =")
+      ? values?.[0] === server.id ? [{ ...server, deletion_status: deletionStatus }] : []
+      : values?.[0] === server.owner_discord_id || values?.[1] === true ? [{ ...server, deletion_status: deletionStatus }] : [] };
+  });
+  t.mock.method(database, "connect", async () => ({
+    async query(sql: string) {
+      if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: true }] };
+      if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
+      return { rows: [] };
+    },
+    release() {},
+  }));
   const app = express();
   app.use(express.json());
   const management = express.Router();
   management.use((_req, res) => { res.json({ management: true }); });
   app.use("/api/hosted/servers", createHostedServersRouter({
     management,
-    database: {
-      async query(sql, values) {
-        return { rows: sql.includes("WHERE id =")
-          ? values[0] === server.id ? [{ ...server, deletion_status: deletionStatus }] : []
-          : values[0] === server.owner_discord_id || values[1] === true ? [{ ...server, deletion_status: deletionStatus }] : [] };
-      },
-    },
+    database,
     requireAuthenticated(req, res, next) {
       const id = req.get("X-Test-User");
       if (!id) { res.status(401).json({ error: "Authentication required." }); return; }
@@ -65,7 +88,7 @@ test("queued and failed deletions block console, power and all management routes
   for (const status of ["queued", "failed"] as const) {
     const { request, calls } = await harness(t, undefined, false, status);
     for (const user of ["owner", "admin"]) {
-      for (const suffix of ["/console", "/files", "/sftp/access", "/settings", "/metrics"]) {
+      for (const suffix of ["/console", "/files", "/sftp/access", "/settings", "/metrics", "/modrinth"]) {
         assert.equal((await request("/test-server" + suffix, user)).status, 409);
       }
       assert.equal((await request("/test-server/power", user, { action: "start" })).status, 409);
@@ -104,7 +127,7 @@ test("server listing never returns console credentials or private connection det
 
 test("nested file, SFTP, settings and metrics routes inherit ownership and authentication", async (t) => {
   const { request } = await harness(t);
-  for (const suffix of ["/metrics", "/files", "/files/content", "/settings", "/sftp", "/sftp/keys", "/sftp/access"]) {
+  for (const suffix of ["/metrics", "/files", "/files/content", "/settings", "/sftp", "/sftp/keys", "/sftp/access", "/modrinth"]) {
     assert.equal((await request("/test-server" + suffix)).status, 401);
     assert.equal((await request("/test-server" + suffix, "other")).status, 404);
     assert.equal((await request("/test-server" + suffix, "owner")).status, 200);
