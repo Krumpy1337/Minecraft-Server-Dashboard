@@ -34,7 +34,8 @@
           <h2>Sign in to your panel</h2>
           <p class="login-subtitle">Sign in to manage your Minecraft servers.</p>
           <a id="discord-login" class="button button-discord login-submit" href="/auth/discord"><span class="discord-mark">◉</span> Continue with Discord <span aria-hidden="true">→</span></a>
-          <p class="login-footnote discord-footnote">Discord is the only sign-in provider. Admin access is granted to approved Discord accounts.</p>
+          <a id="google-login" class="button button-google login-submit" href="/auth/google" style="margin-top:10px;background:#ffffff;color:#111827;border:1px solid #d1d5db;"><span class="google-mark" style="font-weight:700;color:#4285f4;">G</span> Continue with Google <span aria-hidden="true">→</span></a>
+          <p class="login-footnote discord-footnote">Sign in with Discord or Google. Admin access is granted to approved accounts.</p>
           <div class="login-divider"><span></span> OR <span></span></div>
           <button id="demo-login" class="button button-secondary demo-button"><span class="demo-icon">◈</span> Explore demo dashboard</button>
           <p class="login-footnote">Demo mode uses sample data stored only in this browser.</p>
@@ -64,6 +65,12 @@
           <button class="nav-link" data-page="settings"><span class="nav-icon">⚙</span> Settings</button>
         </nav>
         <div class="sidebar-bottom">
+          <div class="help-card" id="linked-accounts-card" hidden>
+            <div class="help-icon">G</div>
+            <strong>Connected Accounts</strong>
+            <p id="linked-accounts-text">Link your Google account for unified sign-in.</p>
+            <a href="/auth/google" id="link-google-btn">Link Google account <span>↗</span></a>
+          </div>
           <div class="help-card"><div class="help-icon">?</div><strong>Need a hand?</strong><p>Visit our help center for guides and answers.</p><a href="#" id="help-link">Open help center <span>↗</span></a></div>
           <div class="user-card"><span class="user-avatar" id="user-avatar">A</span><span><strong id="account-name">Account</strong><small id="account-label">Discord account</small></span><button id="sign-out" aria-label="Sign out">↗</button></div>
         </div>
@@ -77,6 +84,6 @@
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
       <div id="modal-root"></div>
     </div>
-    <script src="app.js?v=16"></script>
+    <script src="app.js?v=17"></script>
   </body>
 </html>

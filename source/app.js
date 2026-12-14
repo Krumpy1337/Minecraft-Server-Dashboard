@@ -1490,6 +1490,12 @@ document.getElementById("discord-login").addEventListener("click", (event) => {
     showToast("Discord sign-in requires the Node.js backend to be running.");
   }
 });
+document.getElementById("google-login")?.addEventListener("click", (event) => {
+  if (window.location.protocol === "file:") {
+    event.preventDefault();
+    showToast("Google sign-in requires the Node.js backend to be running.");
+  }
+});
 document.getElementById("sign-out").addEventListener("click", async () => {
   if (currentUser && !currentUser.demo) {
     try {
@@ -1544,10 +1550,45 @@ async function restoreDiscordSession() {
     document.getElementById("plans-nav").hidden = !currentUser.isAdmin;
     document.querySelectorAll(".admin-nav").forEach((item) => item.hidden = !currentUser.isAdmin);
     document.querySelectorAll(".auth-nav").forEach((item) => item.hidden = false);
-    setAccountIdentity(currentUser.username, "My workspace", currentUser.isAdmin ? "Site administrator" : "Discord account");
-    document.getElementById("session-badge").innerHTML = "<span></span> DISCORD SIGN-IN";
+    setAccountIdentity(currentUser.username, "My workspace", currentUser.isAdmin ? "Site administrator" : (currentUser.discordLinked ? "Discord account" : "Google account"));
+    const badgeLabel = currentUser.discordLinked && currentUser.googleLinked
+      ? "DISCORD + GOOGLE"
+      : currentUser.googleLinked
+        ? "GOOGLE SIGN-IN"
+        : "DISCORD SIGN-IN";
+    document.getElementById("session-badge").innerHTML = `<span></span> ${badgeLabel}`;
+    const linkCard = document.getElementById("linked-accounts-card");
+    const linkText = document.getElementById("linked-accounts-text");
+    const linkBtn = document.getElementById("link-google-btn");
+    if (linkCard && linkText && linkBtn && result.googleEnabled) {
+      linkCard.hidden = false;
+      if (currentUser.googleLinked) {
+        linkText.textContent = `Google linked: ${currentUser.googleEmail || "connected"}`;
+        if (currentUser.discordLinked) {
+          linkBtn.textContent = "Unlink Google";
+          linkBtn.setAttribute("href", "#");
+          linkBtn.onclick = async (e) => {
+            e.preventDefault();
+            const r = await fetch("/auth/google/unlink", { method: "POST", credentials: "same-origin" });
+            if (r.ok) { showToast("Google account unlinked."); location.reload(); }
+          };
+        } else {
+          linkBtn.innerHTML = 'Link Discord account <span>↗</span>';
+          linkBtn.setAttribute("href", "/auth/discord");
+          linkBtn.onclick = null;
+        }
+      } else {
+        linkText.textContent = "Link your Google account for unified sign-in.";
+        linkBtn.innerHTML = 'Link Google account <span>↗</span>';
+        linkBtn.setAttribute("href", "/auth/google");
+        linkBtn.onclick = null;
+      }
+    }
     document.getElementById("account-mode-notice").hidden = false;
-    if (new URLSearchParams(window.location.search).has("auth")) showToast("Discord sign-in failed. Please try again.");
+    const qp = new URLSearchParams(window.location.search);
+    if (qp.has("auth")) showToast("Sign-in failed. Please try again.");
+    if (qp.get("linked") === "google") showToast("Google account linked successfully!");
+    if (qp.get("link") === "conflict") showToast("That Google account is already linked to another user.");
     renderPage();
   } catch (error) {
     console.error("Could not restore Discord session:", error);

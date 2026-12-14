@@ -39,6 +39,10 @@ const databaseUrl = process.env.DATABASE_URL;
 const discordClientId = process.env.DISCORD_CLIENT_ID;
 const discordClientSecret = process.env.DISCORD_CLIENT_SECRET;
 const discordCallbackUrl = process.env.DISCORD_CALLBACK_URL;
+const googleClientId = process.env.GOOGLE_CLIENT_ID ?? "";
+const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET ?? "";
+const googleCallbackUrl = process.env.GOOGLE_CALLBACK_URL ?? "https://blockhost.krumpy.xyz/auth/google/callback";
+const googleAuthEnabled = Boolean(googleClientId && googleClientSecret);
 const serverCredentialsKey = process.env.SERVER_CREDENTIALS_KEY;
 const minecraftAllowedHosts = new Set(
   (process.env.MINECRAFT_ALLOWED_HOSTS ?? "")
@@ -192,6 +196,162 @@ app.get(
   passport.authenticate("discord", { failureRedirect: "/?auth=failed" }),
   (_req, res) => res.redirect("/"),
 );
+
+// --- Google OAuth 2.0 (Sign-In & Account Linking) ---
+app.get("/auth/google", (req, res) => {
+  if (!googleAuthEnabled) {
+    res.status(503).send("Google sign-in is not configured on this server.");
+    return;
+  }
+  const state = randomBytes(16).toString("hex");
+  const sess = req.session as unknown as Record<string, unknown>;
+  sess.googleOAuthState = state;
+  req.session.save(() => {
+    const params = new URLSearchParams({
+      client_id: googleClientId,
+      redirect_uri: googleCallbackUrl,
+      response_type: "code",
+      scope: "openid email profile",
+      prompt: "select_account",
+      state,
+    });
+    res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+  });
+});
+
+app.get("/auth/google/callback", async (req, res) => {
+  if (!googleAuthEnabled) {
+    res.redirect("/?auth=failed");
+    return;
+  }
+  const sess = req.session as unknown as Record<string, unknown>;
+  const expectedState = typeof sess.googleOAuthState === "string" ? sess.googleOAuthState : "";
+  delete sess.googleOAuthState;
+  const returnedState = typeof req.query.state === "string" ? req.query.state : "";
+  const code = typeof req.query.code === "string" ? req.query.code : "";
+  if (!expectedState || expectedState !== returnedState || !code) {
+    res.redirect("/?auth=failed");
+    return;
+  }
+  try {
+    const tokResp = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: googleClientId,
+        client_secret: googleClientSecret,
+        code,
+        grant_type: "authorization_code",
+        redirect_uri: googleCallbackUrl,
+      }),
+    });
+    if (!tokResp.ok) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const tokData = (await tokResp.json()) as { access_token?: string };
+    if (!tokData.access_token) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const userResp = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+      headers: { Authorization: `Bearer ${tokData.access_token}` },
+    });
+    if (!userResp.ok) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const gUser = (await userResp.json()) as { sub?: string; email?: string; name?: string; picture?: string };
+    if (!gUser.sub || !gUser.email) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const normEmail = gUser.email.trim().toLowerCase();
+
+    // Case 1: Already signed in -> link Google account to current Blockhost account
+    if (req.isAuthenticated() && req.user) {
+      const conflict = await pool.query(
+        "SELECT discord_id FROM discord_accounts WHERE google_id = $1 AND discord_id <> $2 LIMIT 1",
+        [gUser.sub, req.user.id],
+      );
+      if (conflict.rows.length > 0) {
+        const otherId = String(conflict.rows[0].discord_id);
+        // Only auto-clean a Google-only stub with no hosted servers
+        if (otherId.startsWith("google:")) {
+          const srvCount = await pool.query("SELECT 1 FROM hosted_servers WHERE owner_discord_id = $1 LIMIT 1", [otherId]);
+          if (srvCount.rows.length === 0) {
+            await pool.query("DELETE FROM discord_accounts WHERE discord_id = $1", [otherId]);
+          } else {
+            res.redirect("/?link=conflict");
+            return;
+          }
+        } else {
+          res.redirect("/?link=conflict");
+          return;
+        }
+      }
+      await pool.query(
+        "UPDATE discord_accounts SET google_id = $1, google_email = $2, last_seen_at = NOW() WHERE discord_id = $3",
+        [gUser.sub, normEmail, req.user.id],
+      );
+      res.redirect("/?linked=google");
+      return;
+    }
+
+    // Case 2: Sign in with Google -> match existing linked account or create Google-backed account
+    const existing = await pool.query(
+      "SELECT discord_id, username, avatar_url FROM discord_accounts WHERE google_id = $1 OR LOWER(google_email) = $2 LIMIT 1",
+      [gUser.sub, normEmail],
+    );
+    let account: DiscordAccount;
+    if (existing.rows.length > 0) {
+      const row = existing.rows[0];
+      account = {
+        id: String(row.discord_id),
+        username: String(row.username),
+        avatar: row.avatar_url ? String(row.avatar_url) : null,
+      };
+      await pool.query(
+        "UPDATE discord_accounts SET google_id = $1, google_email = $2, last_seen_at = NOW() WHERE discord_id = $3",
+        [gUser.sub, normEmail, account.id],
+      );
+    } else {
+      const displayName = (gUser.name?.trim() || normEmail.split("@")[0] || "google-user").slice(0, 64);
+      const syntheticId = `google:${gUser.sub}`;
+      await pool.query(
+        `INSERT INTO discord_accounts (discord_id, username, avatar_url, google_id, google_email, last_seen_at)
+         VALUES ($1, $2, NULL, $3, $4, NOW())
+         ON CONFLICT (discord_id) DO UPDATE
+         SET username = EXCLUDED.username, google_id = EXCLUDED.google_id, google_email = EXCLUDED.google_email, last_seen_at = NOW()`,
+        [syntheticId, displayName, gUser.sub, normEmail],
+      );
+      account = { id: syntheticId, username: displayName, avatar: null };
+    }
+    req.login(account, (loginErr) => {
+      if (loginErr) {
+        res.redirect("/?auth=failed");
+        return;
+      }
+      res.redirect("/");
+    });
+  } catch (error) {
+    console.error("Google OAuth callback error:", error);
+    res.redirect("/?auth=failed");
+  }
+});
+
+app.post("/auth/google/unlink", requireAuthenticated, async (req, res, next) => {
+  try {
+    if (req.user!.id.startsWith("google:")) {
+      res.status(400).json({ error: "Cannot unlink Google from a Google-only account." });
+      return;
+    }
+    await pool.query("UPDATE discord_accounts SET google_id = NULL, google_email = NULL WHERE discord_id = $1", [req.user!.id]);
+    res.json({ ok: true });
+  } catch (error) {
+    next(error);
+  }
+});
 app.post("/auth/logout", requireAuthenticated, async (req, res, next) => {
   try {
     await hostingManagement.revokeSession(req.sessionID);
@@ -208,19 +368,29 @@ app.post("/auth/logout", requireAuthenticated, async (req, res, next) => {
 
 app.get("/api/me", async (req, res, next) => {
   if (!req.isAuthenticated() || !req.user) {
-    res.status(401).json({ authenticated: false });
+    res.status(401).json({ authenticated: false, googleEnabled: googleAuthEnabled });
     return;
   }
   try {
     await updateAccountRecord(req.user);
+    const linkRow = await pool.query(
+      "SELECT google_id, google_email FROM discord_accounts WHERE discord_id = $1 LIMIT 1",
+      [req.user.id],
+    );
+    const googleId = linkRow.rows[0]?.google_id ? String(linkRow.rows[0].google_id) : null;
+    const googleEmail = linkRow.rows[0]?.google_email ? String(linkRow.rows[0].google_email) : null;
     res.setHeader("Cache-Control", "no-store");
     res.json({
       authenticated: true,
+      googleEnabled: googleAuthEnabled,
       user: {
         id: req.user.id,
         username: req.user.username,
         avatar: req.user.avatar,
         isAdmin: adminDiscordIds.has(req.user.id),
+        discordLinked: !req.user.id.startsWith("google:"),
+        googleLinked: Boolean(googleId),
+        googleEmail,
       },
     });
   } catch (error) {
@@ -775,6 +945,8 @@ pool
         last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    await pool.query("ALTER TABLE discord_accounts ADD COLUMN IF NOT EXISTS google_id TEXT UNIQUE");
+    await pool.query("ALTER TABLE discord_accounts ADD COLUMN IF NOT EXISTS google_email TEXT");
     await pool.query(`
       CREATE TABLE IF NOT EXISTS hosted_servers (
         id TEXT PRIMARY KEY,
