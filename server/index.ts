@@ -152,10 +152,12 @@ app.use(passport.session());
 
 async function updateAccountRecord(user: DiscordAccount): Promise<void> {
   await pool.query(
-    `INSERT INTO discord_accounts (discord_id, username, avatar_url, last_seen_at)
-     VALUES ($1, $2, $3, NOW())
+    `INSERT INTO discord_accounts (discord_id, username, avatar_url, plan_id, last_seen_at)
+     VALUES ($1, $2, $3, 'plan-1', NOW())
      ON CONFLICT (discord_id) DO UPDATE
-     SET username = EXCLUDED.username, avatar_url = EXCLUDED.avatar_url, last_seen_at = NOW()`,
+     SET username = EXCLUDED.username, avatar_url = EXCLUDED.avatar_url,
+         plan_id = COALESCE(discord_accounts.plan_id, 'plan-1'),
+         last_seen_at = NOW()`,
     [user.id, user.username, user.avatar],
   );
 }
@@ -324,10 +326,11 @@ app.get("/auth/google/callback", async (req, res) => {
       const displayName = (gUser.name?.trim() || normEmail.split("@")[0] || "google-user").slice(0, 64);
       const syntheticId = `google:${gUser.sub}`;
       await pool.query(
-        `INSERT INTO discord_accounts (discord_id, username, avatar_url, google_id, google_email, last_seen_at)
-         VALUES ($1, $2, NULL, $3, $4, NOW())
+        `INSERT INTO discord_accounts (discord_id, username, avatar_url, google_id, google_email, plan_id, last_seen_at)
+         VALUES ($1, $2, NULL, $3, $4, 'plan-1', NOW())
          ON CONFLICT (discord_id) DO UPDATE
-         SET username = EXCLUDED.username, google_id = EXCLUDED.google_id, google_email = EXCLUDED.google_email, last_seen_at = NOW()`,
+         SET username = EXCLUDED.username, google_id = EXCLUDED.google_id, google_email = EXCLUDED.google_email,
+             plan_id = COALESCE(discord_accounts.plan_id, 'plan-1'), last_seen_at = NOW()`,
         [syntheticId, displayName, gUser.sub, normEmail],
       );
       account = { id: syntheticId, username: displayName, avatar: null };
@@ -479,10 +482,11 @@ app.get("/auth/microsoft/callback", async (req, res) => {
       const displayName = (mUser.displayName?.trim() || msEmail.split("@")[0] || "ms-user").slice(0, 64);
       const syntheticId = `ms:${mUser.id}`;
       await pool.query(
-        `INSERT INTO discord_accounts (discord_id, username, avatar_url, microsoft_id, microsoft_email, last_seen_at)
-         VALUES ($1, $2, NULL, $3, $4, NOW())
+        `INSERT INTO discord_accounts (discord_id, username, avatar_url, microsoft_id, microsoft_email, plan_id, last_seen_at)
+         VALUES ($1, $2, NULL, $3, $4, 'plan-1', NOW())
          ON CONFLICT (discord_id) DO UPDATE
-         SET username = EXCLUDED.username, microsoft_id = EXCLUDED.microsoft_id, microsoft_email = EXCLUDED.microsoft_email, last_seen_at = NOW()`,
+         SET username = EXCLUDED.username, microsoft_id = EXCLUDED.microsoft_id, microsoft_email = EXCLUDED.microsoft_email,
+             plan_id = COALESCE(discord_accounts.plan_id, 'plan-1'), last_seen_at = NOW()`,
         [syntheticId, displayName, mUser.id, msEmail],
       );
       account = { id: syntheticId, username: displayName, avatar: null };
