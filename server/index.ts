@@ -43,6 +43,11 @@ const googleClientId = process.env.GOOGLE_CLIENT_ID ?? "";
 const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET ?? "";
 const googleCallbackUrl = process.env.GOOGLE_CALLBACK_URL ?? "https://blockhost.krumpy.xyz/auth/google/callback";
 const googleAuthEnabled = Boolean(googleClientId && googleClientSecret);
+const microsoftClientId = process.env.MICROSOFT_CLIENT_ID ?? "";
+const microsoftClientSecret = process.env.MICROSOFT_CLIENT_SECRET ?? "";
+const microsoftTenantId = process.env.MICROSOFT_TENANT_ID ?? "common";
+const microsoftCallbackUrl = process.env.MICROSOFT_CALLBACK_URL ?? "https://blockhost.krumpy.xyz/auth/microsoft/callback";
+const microsoftAuthEnabled = Boolean(microsoftClientId && microsoftClientSecret);
 const serverCredentialsKey = process.env.SERVER_CREDENTIALS_KEY;
 const minecraftAllowedHosts = new Set(
   (process.env.MINECRAFT_ALLOWED_HOSTS ?? "")
@@ -352,6 +357,148 @@ app.post("/auth/google/unlink", requireAuthenticated, async (req, res, next) => 
     next(error);
   }
 });
+
+// --- Microsoft / Entra ID / Windows Hello OAuth 2.0 (Sign-In & Account Linking) ---
+app.get("/auth/microsoft", (req, res) => {
+  if (!microsoftAuthEnabled) {
+    res.status(503).send("Microsoft / Windows Hello sign-in is not configured on this server.");
+    return;
+  }
+  const state = randomBytes(16).toString("hex");
+  const sess = req.session as unknown as Record<string, unknown>;
+  sess.microsoftOAuthState = state;
+  req.session.save(() => {
+    const params = new URLSearchParams({
+      client_id: microsoftClientId,
+      redirect_uri: microsoftCallbackUrl,
+      response_type: "code",
+      response_mode: "query",
+      scope: "openid profile email User.Read",
+      prompt: "select_account",
+      state,
+    });
+    res.redirect(`https://login.microsoftonline.com/${microsoftTenantId}/oauth2/v2.0/authorize?${params.toString()}`);
+  });
+});
+
+app.get("/auth/microsoft/callback", async (req, res) => {
+  if (!microsoftAuthEnabled) {
+    res.redirect("/?auth=failed");
+    return;
+  }
+  const sess = req.session as unknown as Record<string, unknown>;
+  const expectedState = typeof sess.microsoftOAuthState === "string" ? sess.microsoftOAuthState : "";
+  delete sess.microsoftOAuthState;
+  const returnedState = typeof req.query.state === "string" ? req.query.state : "";
+  const code = typeof req.query.code === "string" ? req.query.code : "";
+  if (!expectedState || expectedState !== returnedState || !code) {
+    res.redirect("/?auth=failed");
+    return;
+  }
+  try {
+    const tokResp = await fetch(`https://login.microsoftonline.com/${microsoftTenantId}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: microsoftClientId,
+        client_secret: microsoftClientSecret,
+        code,
+        grant_type: "authorization_code",
+        redirect_uri: microsoftCallbackUrl,
+        scope: "openid profile email User.Read",
+      }),
+    });
+    if (!tokResp.ok) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const tokData = (await tokResp.json()) as { access_token?: string };
+    if (!tokData.access_token) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const userResp = await fetch("https://graph.microsoft.com/v1.0/me", {
+      headers: { Authorization: `Bearer ${tokData.access_token}` },
+    });
+    if (!userResp.ok) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+    const mUser = (await userResp.json()) as { id?: string; displayName?: string; mail?: string; userPrincipalName?: string };
+    const msEmail = (mUser.mail || mUser.userPrincipalName || "").trim().toLowerCase();
+    if (!mUser.id || !msEmail) {
+      res.redirect("/?auth=failed");
+      return;
+    }
+
+    if (req.isAuthenticated() && req.user) {
+      const conflict = await pool.query(
+        "SELECT discord_id FROM discord_accounts WHERE microsoft_id = $1 AND discord_id <> $2 LIMIT 1",
+        [mUser.id, req.user.id],
+      );
+      if (conflict.rows.length > 0) {
+        const otherId = String(conflict.rows[0].discord_id);
+        if (otherId.startsWith("ms:")) {
+          const srvCount = await pool.query("SELECT 1 FROM hosted_servers WHERE owner_discord_id = $1 LIMIT 1", [otherId]);
+          if (srvCount.rows.length === 0) {
+            await pool.query("DELETE FROM discord_accounts WHERE discord_id = $1", [otherId]);
+          } else {
+            res.redirect("/?link=conflict");
+            return;
+          }
+        } else {
+          res.redirect("/?link=conflict");
+          return;
+        }
+      }
+      await pool.query(
+        "UPDATE discord_accounts SET microsoft_id = $1, microsoft_email = $2, last_seen_at = NOW() WHERE discord_id = $3",
+        [mUser.id, msEmail, req.user.id],
+      );
+      res.redirect("/?linked=microsoft");
+      return;
+    }
+
+    const existing = await pool.query(
+      "SELECT discord_id, username, avatar_url FROM discord_accounts WHERE microsoft_id = $1 OR LOWER(microsoft_email) = $2 OR LOWER(google_email) = $2 LIMIT 1",
+      [mUser.id, msEmail],
+    );
+    let account: DiscordAccount;
+    if (existing.rows.length > 0) {
+      const row = existing.rows[0];
+      account = {
+        id: String(row.discord_id),
+        username: String(row.username),
+        avatar: row.avatar_url ? String(row.avatar_url) : null,
+      };
+      await pool.query(
+        "UPDATE discord_accounts SET microsoft_id = $1, microsoft_email = $2, last_seen_at = NOW() WHERE discord_id = $3",
+        [mUser.id, msEmail, account.id],
+      );
+    } else {
+      const displayName = (mUser.displayName?.trim() || msEmail.split("@")[0] || "ms-user").slice(0, 64);
+      const syntheticId = `ms:${mUser.id}`;
+      await pool.query(
+        `INSERT INTO discord_accounts (discord_id, username, avatar_url, microsoft_id, microsoft_email, last_seen_at)
+         VALUES ($1, $2, NULL, $3, $4, NOW())
+         ON CONFLICT (discord_id) DO UPDATE
+         SET username = EXCLUDED.username, microsoft_id = EXCLUDED.microsoft_id, microsoft_email = EXCLUDED.microsoft_email, last_seen_at = NOW()`,
+        [syntheticId, displayName, mUser.id, msEmail],
+      );
+      account = { id: syntheticId, username: displayName, avatar: null };
+    }
+    req.login(account, (loginErr) => {
+      if (loginErr) {
+        res.redirect("/?auth=failed");
+        return;
+      }
+      res.redirect("/");
+    });
+  } catch (error) {
+    console.error("Microsoft OAuth callback error:", error);
+    res.redirect("/?auth=failed");
+  }
+});
 app.post("/auth/logout", requireAuthenticated, async (req, res, next) => {
   try {
     await hostingManagement.revokeSession(req.sessionID);
@@ -368,29 +515,34 @@ app.post("/auth/logout", requireAuthenticated, async (req, res, next) => {
 
 app.get("/api/me", async (req, res, next) => {
   if (!req.isAuthenticated() || !req.user) {
-    res.status(401).json({ authenticated: false, googleEnabled: googleAuthEnabled });
+    res.status(401).json({ authenticated: false, googleEnabled: googleAuthEnabled, microsoftEnabled: microsoftAuthEnabled });
     return;
   }
   try {
     await updateAccountRecord(req.user);
     const linkRow = await pool.query(
-      "SELECT google_id, google_email FROM discord_accounts WHERE discord_id = $1 LIMIT 1",
+      "SELECT google_id, google_email, microsoft_id, microsoft_email FROM discord_accounts WHERE discord_id = $1 LIMIT 1",
       [req.user.id],
     );
     const googleId = linkRow.rows[0]?.google_id ? String(linkRow.rows[0].google_id) : null;
     const googleEmail = linkRow.rows[0]?.google_email ? String(linkRow.rows[0].google_email) : null;
+    const microsoftId = linkRow.rows[0]?.microsoft_id ? String(linkRow.rows[0].microsoft_id) : null;
+    const microsoftEmail = linkRow.rows[0]?.microsoft_email ? String(linkRow.rows[0].microsoft_email) : null;
     res.setHeader("Cache-Control", "no-store");
     res.json({
       authenticated: true,
       googleEnabled: googleAuthEnabled,
+      microsoftEnabled: microsoftAuthEnabled,
       user: {
         id: req.user.id,
         username: req.user.username,
         avatar: req.user.avatar,
         isAdmin: adminDiscordIds.has(req.user.id),
-        discordLinked: !req.user.id.startsWith("google:"),
+        discordLinked: !req.user.id.startsWith("google:") && !req.user.id.startsWith("ms:"),
         googleLinked: Boolean(googleId),
         googleEmail,
+        microsoftLinked: Boolean(microsoftId),
+        microsoftEmail,
       },
     });
   } catch (error) {
@@ -947,6 +1099,8 @@ pool
     `);
     await pool.query("ALTER TABLE discord_accounts ADD COLUMN IF NOT EXISTS google_id TEXT UNIQUE");
     await pool.query("ALTER TABLE discord_accounts ADD COLUMN IF NOT EXISTS google_email TEXT");
+    await pool.query("ALTER TABLE discord_accounts ADD COLUMN IF NOT EXISTS microsoft_id TEXT UNIQUE");
+    await pool.query("ALTER TABLE discord_accounts ADD COLUMN IF NOT EXISTS microsoft_email TEXT");
     await pool.query(`
       CREATE TABLE IF NOT EXISTS hosted_servers (
         id TEXT PRIMARY KEY,

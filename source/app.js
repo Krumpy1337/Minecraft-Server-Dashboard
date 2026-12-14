@@ -1560,35 +1560,38 @@ async function restoreDiscordSession() {
     const linkCard = document.getElementById("linked-accounts-card");
     const linkText = document.getElementById("linked-accounts-text");
     const linkBtn = document.getElementById("link-google-btn");
-    if (linkCard && linkText && linkBtn && result.googleEnabled) {
+    const linkMsBtn = document.getElementById("link-microsoft-btn");
+    if (linkCard && linkText && linkBtn && (result.googleEnabled || result.microsoftEnabled)) {
       linkCard.hidden = false;
-      if (currentUser.googleLinked) {
-        linkText.textContent = `Google linked: ${currentUser.googleEmail || "connected"}`;
-        if (currentUser.discordLinked) {
-          linkBtn.textContent = "Unlink Google";
-          linkBtn.setAttribute("href", "#");
-          linkBtn.onclick = async (e) => {
-            e.preventDefault();
-            const r = await fetch("/auth/google/unlink", { method: "POST", credentials: "same-origin" });
-            if (r.ok) { showToast("Google account unlinked."); location.reload(); }
-          };
-        } else {
-          linkBtn.innerHTML = 'Link Discord account <span>↗</span>';
-          linkBtn.setAttribute("href", "/auth/discord");
-          linkBtn.onclick = null;
-        }
-      } else {
-        linkText.textContent = "Link your Google account for unified sign-in.";
+      const parts = [];
+      if (currentUser.googleLinked) parts.push(`Google: ${currentUser.googleEmail || "linked"}`);
+      if (currentUser.microsoftLinked) parts.push(`Microsoft: ${currentUser.microsoftEmail || "linked"}`);
+      linkText.textContent = parts.length ? parts.join(" • ") : "Link Google or Microsoft / Windows Hello for unified sign-in.";
+      if (currentUser.googleLinked && currentUser.discordLinked) {
+        linkBtn.textContent = "Unlink Google";
+        linkBtn.setAttribute("href", "#");
+        linkBtn.onclick = async (e) => {
+          e.preventDefault();
+          const r = await fetch("/auth/google/unlink", { method: "POST", credentials: "same-origin" });
+          if (r.ok) { showToast("Google account unlinked."); location.reload(); }
+        };
+      } else if (!currentUser.googleLinked && result.googleEnabled) {
         linkBtn.innerHTML = 'Link Google account <span>↗</span>';
         linkBtn.setAttribute("href", "/auth/google");
         linkBtn.onclick = null;
+      } else {
+        linkBtn.hidden = true;
+      }
+      if (linkMsBtn) {
+        linkMsBtn.hidden = !result.microsoftEnabled || currentUser.microsoftLinked;
       }
     }
     document.getElementById("account-mode-notice").hidden = false;
     const qp = new URLSearchParams(window.location.search);
     if (qp.has("auth")) showToast("Sign-in failed. Please try again.");
     if (qp.get("linked") === "google") showToast("Google account linked successfully!");
-    if (qp.get("link") === "conflict") showToast("That Google account is already linked to another user.");
+    if (qp.get("linked") === "microsoft") showToast("Microsoft / Windows Hello account linked successfully!");
+    if (qp.get("link") === "conflict") showToast("That account is already linked to another user.");
     renderPage();
   } catch (error) {
     console.error("Could not restore Discord session:", error);
